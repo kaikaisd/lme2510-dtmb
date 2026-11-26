@@ -27,19 +27,19 @@ cp -a %{stagedir}/. %{buildroot}/
 %files
 %license /usr/share/doc/%{name}/LICENSE
 %doc /usr/share/doc/%{name}/README.md
-/usr/src/%{modname}-%{version}/
+/usr/src/%{modname}-%{srcversion}/
 %config(noreplace) /etc/modprobe.d/lme2510-dtmb.conf
 
 %post
-dkms add -m %{modname} -v %{version} >/dev/null 2>&1 || :
-if dkms build -m %{modname} -v %{version} && dkms install -m %{modname} -v %{version}; then
+dkms add -m %{modname} -v %{srcversion} >/dev/null 2>&1 || :
+if dkms build -m %{modname} -v %{srcversion} && dkms install -m %{modname} -v %{srcversion}; then
     :
 else
     echo "lme2510-dtmb: DKMS build failed (missing kernel-devel?)." >&2
-    echo "Install kernel-devel for $(uname -r) and run: dkms install -m %{modname} -v %{version}" >&2
+    echo "Install kernel-devel for $(uname -r) and run: dkms install -m %{modname} -v %{srcversion}" >&2
 fi
 exit 0
 
 %preun
-dkms remove -m %{modname} -v %{version} --all >/dev/null 2>&1 || :
+dkms remove -m %{modname} -v %{srcversion} --all >/dev/null 2>&1 || :
 exit 0

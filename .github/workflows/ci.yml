@@ -48,7 +48,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y rpm dpkg-dev
       - name: Build packages
-        run: packaging/build-packages.sh "$(cat VERSION)-ci.${GITHUB_RUN_NUMBER}" dist
+        run: packaging/build-packages.sh "$(cat VERSION)~ci.${GITHUB_RUN_NUMBER}" dist
       - name: Inspect packages
         run: |
           dpkg-deb --info dist/*.deb

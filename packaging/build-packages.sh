@@ -41,9 +41,12 @@ dpkg-deb --root-owner-group --build "$DEB" "$OUT/${PKG}_${VERSION}_all.deb"
 RPMTOP="$WORK/rpm"
 install -d "$RPMTOP/BUILD" "$RPMTOP/RPMS" "$RPMTOP/SPECS" "$RPMTOP/SOURCES" "$RPMTOP/SRPMS"
 stage "$RPMTOP/stage"
+# RPM Version may not contain '-'; '~' keeps pre-release sorting.
+RPM_VERSION="$(printf '%s' "$VERSION" | tr '-' '~')"
 rpmbuild -bb "$ROOT/packaging/rpm/lme2510-dtmb-dkms.spec" \
     --define "_topdir $RPMTOP" \
-    --define "pkgversion $VERSION" \
+    --define "pkgversion $RPM_VERSION" \
+    --define "srcversion $VERSION" \
     --define "homepage $HOMEPAGE" \
     --define "stagedir $RPMTOP/stage" \
     --define "_build_id_links none"
