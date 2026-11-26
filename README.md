@@ -34,17 +34,6 @@ This driver started from the reverse-engineered kernel driver in
   and noise registers. While streaming they're taken from the bridge's EP
   0x8A status messages, so no I2C is needed.
 
-Measured on a Hong Kong multiplex set (all 8 MHz DTMB):
-
-| Mux | Rate | CC errors (after the first 2 s of a tune) |
-|---|---|---|
-| 474 MHz | 9.7 Mbps | 0 |
-| 506 MHz | 15.4 Mbps | 0 |
-| 562 MHz | 18.3 Mbps | 0 |
-| 586 MHz | 20.8 Mbps | 0 (60 s) |
-| 594 MHz | 20.7 Mbps | 0 (30 s) |
-| 610 MHz | 20.3 Mbps | 0 |
-
 ## Installation
 
 ### 1. Firmware (required)
