@@ -1,0 +1,13 @@
+*.ko
+*.o
+*.mod
+*.mod.c
+*.order
+*.symvers
+*.cmd
+.*.cmd
+.tmp_versions/
+.cache.mk
+dist/
+build/
+*.fw

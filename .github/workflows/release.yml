@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches VERSION
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          FILE="$(cat VERSION)"
+          if [ "$TAG" != "$FILE" ]; then
+            echo "Tag v$TAG does not match VERSION file ($FILE)" >&2
+            exit 1
+          fi
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm dpkg-dev build-essential "linux-headers-$(uname -r)"
+      - name: Build module (sanity check)
+        run: make -C src KVERSION="$(uname -r)"
+      - name: Build packages
+        run: packaging/build-packages.sh "${GITHUB_REF_NAME#v}" dist
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "lme2510-dtmb $GITHUB_REF_NAME" \
+            --generate-notes

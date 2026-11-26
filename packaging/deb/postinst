@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+NAME=lme2510-dtmb
+VERSION=@VERSION@
+case "$1" in
+configure)
+    dkms add -m "$NAME" -v "$VERSION" >/dev/null 2>&1 || true
+    if dkms build -m "$NAME" -v "$VERSION" && dkms install -m "$NAME" -v "$VERSION"; then
+        :
+    else
+        echo "lme2510-dtmb: DKMS build failed (missing kernel headers?)." >&2
+        echo "Install headers for $(uname -r) and run: dkms install -m $NAME -v $VERSION" >&2
+    fi
+    ;;
+esac
+exit 0

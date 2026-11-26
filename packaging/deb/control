@@ -1,0 +1,14 @@
+Package: lme2510-dtmb-dkms
+Version: @VERSION@
+Architecture: all
+Section: kernel
+Priority: optional
+Depends: dkms, build-essential | gcc, make
+Recommends: linux-headers-generic | linux-headers
+Maintainer: lme2510-dtmb maintainers <noreply@github.com>
+Homepage: @HOMEPAGE@
+Description: Linux DVB driver for LME2510C + LGS8GL5 + MAX2165 DTMB USB sticks (DKMS)
+ Kernel module lme2510_dtmb for USB 3344:1120 DTMB receivers built on the
+ Leaguer LME2510C bridge, Legend Silicon LGS8GL5 demodulator and Maxim
+ MAX2165 tuner. Provides /dev/dvb/adapterN for tvheadend, dvbv5-zap etc.
+ The bridge firmware is not included; see README.

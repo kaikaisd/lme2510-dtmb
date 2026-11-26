@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+NAME=lme2510-dtmb
+VERSION=@VERSION@
+case "$1" in
+remove|upgrade|deconfigure)
+    dkms remove -m "$NAME" -v "$VERSION" --all >/dev/null 2>&1 || true
+    ;;
+esac
+exit 0
