@@ -133,6 +133,7 @@ can show a few continuity errors while the demod settles. That's normal.
 | `force_cold` | `0` | Force a cold reset + firmware reload at attach |
 | `ml_ref_khz` | `12000` | MAX2165 PLL reference |
 | `ml_lock_wait_ms` | `3000` | How long `set_frontend` waits for lock |
+| `dead_after_timeouts` | `6` | Give up on a stick after this many consecutive command timeouts (fail fast until replugged); `0` = never |
 | `pid_filter` | `0` | Use the bridge's hardware PID filter (not needed) |
 | `debug` | `0` | `1` = verbose log, `2` = register-level log |
 
@@ -147,6 +148,26 @@ Example: `echo "options lme2510_dtmb debug=1" | sudo tee /etc/modprobe.d/lme2510
 
 Both are **relative** values (`FE_SCALE_RELATIVE`). There's no dB calibration
 for this chip, so use them to compare muxes or antennas, not as absolute C/N.
+
+## Several sticks / virtual machines
+
+Every message in `dmesg` is prefixed with the stick's USB port
+(`lme_dtmb 9-4: ...`), so you can tell several sticks apart.
+
+The sticks share one USB ID (`3344:1120`) and, at least in the units tested,
+the same serial number. They also drop off the bus and re-enumerate once after
+the firmware upload. **In a VM, pass each stick through by its host USB port**
+(or pass a whole USB controller through via PCI), never by vendor:product ID.
+With ID-based passthrough, two identical sticks get swapped or lost during that
+re-enumeration. The symptoms are `can't set config #1, error -32`, a stick that
+asks for firmware again seconds after receiving it, commands timing out, and
+tvheadend hanging in a tune.
+
+If a stick stops responding anyway, the driver marks it dead after
+`dead_after_timeouts` consecutive timeouts and fails further commands
+immediately, so tvheadend can move on to another tuner. Replug the stick to
+recover. tvheadend may miss an adapter that disappears and comes back within a
+few seconds at start-up; restart tvheadend once all sticks have settled.
 
 ## Known limitations
 
