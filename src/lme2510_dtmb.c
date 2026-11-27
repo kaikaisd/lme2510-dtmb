@@ -222,9 +222,13 @@ static int post_fw_handover_mode = 2;
 module_param(post_fw_handover_mode, int, 0644);
 MODULE_PARM_DESC(post_fw_handover_mode, "Post-firmware handover mode: 0=wait warm re-enum, 1=same-probe, 2=hybrid (default)");
 
-static int same_probe_wait_ms = 12000;
+static int same_probe_wait_ms = 5000;
 module_param(same_probe_wait_ms, int, 0644);
-MODULE_PARM_DESC(same_probe_wait_ms, "same-probe bridge ready wait budget after 0x8A");
+MODULE_PARM_DESC(same_probe_wait_ms, "same-probe bridge ready wait budget after 0x8A (wall clock, ms)");
+
+static int same_probe_max_timeouts = 3;
+module_param(same_probe_max_timeouts, int, 0644);
+MODULE_PARM_DESC(same_probe_max_timeouts, "Stop the same-probe wait after this many consecutive command timeouts (bridge re-enumerated)");
 
 /*
  * 固件上传模式:
@@ -4569,26 +4573,44 @@ static bool lme_wait_bridge_ready(struct lme_state *st, int ms_total)
     int waited = 0, ret = -ETIMEDOUT, tries;
     u8 id = 0, reset = 0;
 
-    msleep(500);
-    waited += 500;
-    tries = ms_total > waited ? (ms_total - waited) / 100 : 0;
+    /*
+     * Real wall-clock budget.  Probe runs in the USB hub worker, so every
+     * second spent here also blocks enumeration of every other USB device
+     * (including this stick's own warm re-enumeration).  A bridge that hands
+     * over in place answers on the first poll (~500 ms); one that has
+     * re-enumerated only produces timeouts, so stop after a few of those.
+     */
+    unsigned long deadline = jiffies + msecs_to_jiffies(ms_total);
+    unsigned long t0 = jiffies;
+    int timeouts = 0;
 
-    for (int i = 0; i < tries; i++, waited += 100) {
+    msleep(500);
+    for (tries = 0; time_before(jiffies, deadline); tries++) {
         ret = gl5_demod_read(st, 0x00, &id);
+        waited = jiffies_to_msecs(jiffies - t0);
         if (ret == 0 && gl5_chip_id_valid(id)) {
             gl5_demod_read(st, GL5_R_RESET, &reset);
             sinfo(st, "post-8A bridge ready @%dms chip_id=0x%02x reset=0x%02x\n",
                   waited, id, reset);
             return true;
         }
-        if ((i % 5) == 0)
-            sinfo(st, "post-8A gl5[%d]: ret=%d chip_id=0x%02x\n",
-                  i, ret, id);
+        if (ret == -ENODEV || ret == -ESHUTDOWN || ret == -EPROTO)
+            break;
+        if (ret == -ETIMEDOUT && ++timeouts >= same_probe_max_timeouts) {
+            sinfo(st, "post-8A: %d consecutive timeouts @%dms, bridge has re-enumerated\n",
+                  timeouts, waited);
+            break;
+        }
+        if (ret != -ETIMEDOUT)
+            timeouts = 0;
+        if ((tries % 5) == 0)
+            sinfo(st, "post-8A gl5[%d]: ret=%d chip_id=0x%02x @%dms\n",
+                  tries, ret, id, waited);
         msleep(100);
     }
 
-    serr(st, "post-8A bridge not ready after %dms (last ret=%d chip_id=0x%02x)\n",
-         ms_total, ret, id);
+    serr(st, "post-8A bridge not ready after %ums (last ret=%d chip_id=0x%02x)\n",
+         jiffies_to_msecs(jiffies - t0), ret, id);
     return false;
 }
 
