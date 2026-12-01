@@ -55,6 +55,8 @@
 #define LME_VID           0x3344
 #define LME_PID           0x1120
 #define LME_FW_NAME       "dvb-usb-lme2510c-dtmb.fw"
+/* extracted from the Windows LME_DTV.sys (tools/extract-firmware.py); preferred */
+#define LME_FW_WIN_NAME   "dvb-usb-lme2510c-mvb3885.fw"
 #define LME_ROM_NAME      "dvb-usb-lme2510c-dtmb-rom.fw"
 
 #define LME_EP_CMD_OUT    0x01   /* Bulk OUT: 控制/I2C命令 */
@@ -145,7 +147,7 @@ MODULE_PARM_DESC(ts_c2_val, "GL5 reg C2 TS interface byte (0x28=parallel default
 
 static char *fw_file;
 module_param(fw_file, charp, 0444);
-MODULE_PARM_DESC(fw_file, "Override bridge firmware file in /lib/firmware (e.g. dvb-usb-lme2510c-mvb3885.fw)");
+MODULE_PARM_DESC(fw_file, "Override bridge firmware file in /lib/firmware (default: " LME_FW_WIN_NAME ", else " LME_FW_NAME ")");
 
 static int fe_mainline = 1;
 module_param(fe_mainline, int, 0444);
@@ -174,6 +176,10 @@ MODULE_PARM_DESC(ml_pll_cfg, "debug: force MAX2165 PLL_CFG (reg 6) value on ever
 static int ml_lock_wait_ms = 3000;
 module_param(ml_lock_wait_ms, int, 0644);
 MODULE_PARM_DESC(ml_lock_wait_ms, "fe_mainline: wait up to this long for lock inside set_frontend");
+
+static int dead_after_timeouts = 6;
+module_param(dead_after_timeouts, int, 0644);
+MODULE_PARM_DESC(dead_after_timeouts, "Give up on a stick after this many consecutive command timeouts (0=never); commands then fail fast with -ENODEV until it is replugged");
 
 static int no_i2c_streaming = 1;
 module_param(no_i2c_streaming, int, 0644);
@@ -218,9 +224,13 @@ static int post_fw_handover_mode = 2;
 module_param(post_fw_handover_mode, int, 0644);
 MODULE_PARM_DESC(post_fw_handover_mode, "Post-firmware handover mode: 0=wait warm re-enum, 1=same-probe, 2=hybrid (default)");
 
-static int same_probe_wait_ms = 12000;
+static int same_probe_wait_ms = 5000;
 module_param(same_probe_wait_ms, int, 0644);
-MODULE_PARM_DESC(same_probe_wait_ms, "same-probe bridge ready wait budget after 0x8A");
+MODULE_PARM_DESC(same_probe_wait_ms, "same-probe bridge ready wait budget after 0x8A (wall clock, ms)");
+
+static int same_probe_max_timeouts = 3;
+module_param(same_probe_max_timeouts, int, 0644);
+MODULE_PARM_DESC(same_probe_max_timeouts, "Stop the same-probe wait after this many consecutive command timeouts (bridge re-enumerated)");
 
 /*
  * 固件上传模式:
@@ -262,6 +272,12 @@ static atomic_t bridge_log_count;
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
 
 #define dinfo(fmt, ...)  pr_info("lme_dtmb: " fmt, ##__VA_ARGS__)
+/* per-device variants: prefix the USB port (e.g. "9-4") so multi-stick logs are readable */
+#define LME_DEVNAME(st)  (((st) && (st)->udev) ? dev_name(&(st)->udev->dev) : "-")
+#define sinfo(st, fmt, ...)  pr_info("lme_dtmb %s: " fmt, LME_DEVNAME(st), ##__VA_ARGS__)
+#define serr(st, fmt, ...)   pr_err ("lme_dtmb %s: " fmt, LME_DEVNAME(st), ##__VA_ARGS__)
+#define sdbg(st, fmt, ...)   do { if (debug)   sinfo(st, fmt, ##__VA_ARGS__); } while (0)
+#define sdbg2(st, fmt, ...)  do { if (debug>1) sinfo(st, fmt, ##__VA_ARGS__); } while (0)
 #define derr(fmt, ...)   pr_err ("lme_dtmb: " fmt, ##__VA_ARGS__)
 #define ddbg(fmt, ...)   do { if (debug)   pr_info("lme_dtmb: " fmt, ##__VA_ARGS__); } while (0)
 #define ddbg2(fmt, ...)  do { if (debug>1) pr_info("lme_dtmb: " fmt, ##__VA_ARGS__); } while (0)
@@ -283,7 +299,9 @@ struct lme_state {
     struct dvb_frontend fe;
     struct dmx_frontend fe_hw;
 
-    struct mutex        usb_mutex;     /* 保护usb_bulk_msg        */
+    struct mutex        usb_mutex;
+    int                 io_timeouts;   /* consecutive command timeouts (usb_mutex) */
+    bool                dead;          /* stopped responding: fail fast until replug */     /* 保护usb_bulk_msg        */
     u8                  cmd_buf[64];   /* 收发复用缓冲             */
 
     /* 生命周期 */
@@ -654,11 +672,16 @@ static int lme_usb_talk(struct lme_state *st,
     if (ret)
         return -EAGAIN;
 
+    if (st->dead || atomic_read(&st->disconnected)) {
+        mutex_unlock(&st->usb_mutex);
+        return -ENODEV;
+    }
+
     memcpy(st->cmd_buf, wbuf, wlen);
     ret = usb_bulk_msg(st->udev,
                        usb_sndbulkpipe(st->udev, LME_EP_CMD_OUT),
                        st->cmd_buf, wlen, &actual, 1500);
-    if (ret) { ddbg("bulk OUT ret=%d\n", ret); goto log_out; }
+    if (ret) { sdbg(st, "bulk OUT ret=%d\n", ret); goto log_out; }
 
     if (rlen > 0) {
         if (rbuf)
@@ -668,18 +691,28 @@ static int lme_usb_talk(struct lme_state *st,
                            usb_rcvbulkpipe(st->udev, LME_EP_CMD_IN),
                            st->cmd_buf, rlen, &actual, 1500);
         if (ret == -EOVERFLOW) {
-            ddbg("bulk IN overflow exact-len actual=%d want=%d first=%02x %02x\n",
+            sdbg(st, "bulk IN overflow exact-len actual=%d want=%d first=%02x %02x\n",
                  actual, rlen, st->cmd_buf[0], st->cmd_buf[1]);
             if (rbuf && actual > 0)
                 memcpy(rbuf, st->cmd_buf, min(rlen, actual));
             ret = 0;
         }
-        if (ret) { ddbg("bulk IN ret=%d\n", ret); goto log_out; }
+        if (ret) { sdbg(st, "bulk IN ret=%d\n", ret); goto log_out; }
         if (rbuf && actual > 0)
             memcpy(rbuf, st->cmd_buf, min(rlen, actual));
     }
 log_out:
     lme_usb_log_op(wbuf, wlen, rbuf, rlen, ret);
+    if (ret == -ETIMEDOUT) {
+        if (atomic_read(&st->probe_ok) && dead_after_timeouts > 0 &&
+            ++st->io_timeouts >= dead_after_timeouts && !st->dead) {
+            st->dead = true;
+            serr(st, "stick stopped responding (%d consecutive USB timeouts); "
+                 "failing all commands until it is replugged\n", st->io_timeouts);
+        }
+    } else if (ret == 0) {
+        st->io_timeouts = 0;
+    }
     mutex_unlock(&st->usb_mutex);
     return ret;
 }
@@ -714,7 +747,7 @@ static int lme_usb_talk_fast_exact(struct lme_state *st,
                            usb_rcvbulkpipe(st->udev, LME_EP_CMD_IN),
                            st->cmd_buf, rlen, &actual, 50);
         if (ret == -EOVERFLOW) {
-            ddbg("fast bulk IN overflow actual=%d first=%02x %02x\n",
+            sdbg(st, "fast bulk IN overflow actual=%d first=%02x %02x\n",
                  actual, st->cmd_buf[0], st->cmd_buf[1]);
             if (rbuf && actual > 0)
                 memcpy(rbuf, st->cmd_buf, min(rlen, actual));
@@ -770,7 +803,7 @@ static int lme_fw_usb_talk(struct lme_state *st,
                            usb_rcvbulkpipe(st->udev, LME_EP_CMD_IN),
                            st->cmd_buf, rxlen, &actual, 200);
         if (ret == -EOVERFLOW) {
-            ddbg("fw bulk IN overflow actual=%d first=%02x %02x\n",
+            sdbg(st, "fw bulk IN overflow actual=%d first=%02x %02x\n",
                  actual, st->cmd_buf[0], st->cmd_buf[1]);
             if (rbuf && actual > 0)
                 memcpy(rbuf, st->cmd_buf, min(rlen, actual));
@@ -800,11 +833,11 @@ static int lme_cmd09(struct lme_state *st)
 
     for (i = 0; i < 6; i++) {
         ret = lme_usb_talk(st, w, 2, r, sizeof(r));
-        if (ret == 0)
+        if (ret == 0 || ret == -ENODEV)
             break;
         msleep(80);
     }
-    dinfo("cmd09 ack=0x%02x ret=%d tries=%d\n", r[0], ret, i + 1);
+    sinfo(st, "cmd09 ack=0x%02x ret=%d tries=%d\n", r[0], ret, i + 1);
     return ret;
 }
 
@@ -815,7 +848,7 @@ static int lme_cmd16(struct lme_state *st, u8 mode)
     int ret;
 
     ret = lme_usb_talk(st, w, 3, r, sizeof(r));
-    dinfo("cmd16 mode=%u ack=0x%02x ret=%d%s\n", mode, r[0], ret,
+    sinfo(st, "cmd16 mode=%u ack=0x%02x ret=%d%s\n", mode, r[0], ret,
           (r[0] != 0x77) ? " UNEXPECTED" : "");
     return ret;
 }
@@ -826,7 +859,7 @@ static void lme_coldreset(struct lme_state *st)
     u8 data[] = { 0x0A };
     u8 rb[1];
 
-    dinfo("FRM Firmware Cold Reset (0x0A)\n");
+    sinfo(st, "FRM Firmware Cold Reset (0x0A)\n");
     lme_usb_talk(st, data, 1, rb, 1);
 }
 
@@ -874,10 +907,10 @@ static int gl5_i2c_gate_read(struct lme_state *st, u8 gate, u8 addr, u8 reg,
         rb[2] = ib[1];
     }
     if (wlen > 4)
-        dinfo("gl5_gate%u_r %02x %02x %02x %02x ib=%02x %02x pick=0x%02x ret=%d\n",
+        sinfo(st, "gl5_gate%u_r %02x %02x %02x %02x ib=%02x %02x pick=0x%02x ret=%d\n",
               gate, ob[0], ob[1], ob[2], ob[3], ib[0], ib[1], rb[1], ret);
     else
-        dinfo("gl5_gate%u_r %02x %02x %02x ib=%02x %02x pick=0x%02x ret=%d\n",
+        sinfo(st, "gl5_gate%u_r %02x %02x %02x ib=%02x %02x pick=0x%02x ret=%d\n",
               gate, ob[0], ob[1], ob[2], ib[0], ib[1], rb[1], ret);
     return ret;
 }
@@ -895,7 +928,7 @@ static __maybe_unused int gl5_i2c_gate_write(struct lme_state *st, u8 gate, u8 a
     ob[3] = reg;
     ob[4] = val;
     ret = lme_usb_talk(st, ob, 5, ib, 4);
-    dinfo("gl5_gate%u_w %02x 03 %02x %02x %02x ack=0x%02x ret=%d\n",
+    sinfo(st, "gl5_gate%u_w %02x 03 %02x %02x %02x ack=0x%02x ret=%d\n",
           gate, g, ob[2], reg, val, ib[0], ret);
     return ret;
 }
@@ -907,22 +940,22 @@ static void gl5_gate_probe_and_select(struct lme_state *st, const char *tag)
     int r;
 
     if (i2c_gate == 5) {
-        dinfo("[%s] i2c_gate=5 is MAX2165 tuner gate; forcing GL5 demod gate=4\n", tag);
+        sinfo(st, "[%s] i2c_gate=5 is MAX2165 tuner gate; forcing GL5 demod gate=4\n", tag);
         st->active_gate = LME_GATE_DEMOD;
         return;
     }
 
     st->active_gate = LME_GATE_DEMOD;
     if (i2c_gate == 4) {
-        dinfo("[%s] i2c_gate=4 (GL5 demod locked)\n", tag);
+        sinfo(st, "[%s] i2c_gate=4 (GL5 demod locked)\n", tag);
         return;
     }
 
-    dinfo("=== gate4 probe [%s] warm=%d (gate5 skipped: MAX2165 only) ===\n",
+    sinfo(st, "=== gate4 probe [%s] warm=%d (gate5 skipped: MAX2165 only) ===\n",
           tag, st->warm_attach);
     for (r = 0; r < (int)ARRAY_SIZE(regs); r++) {
         gl5_i2c_gate_read(st, LME_GATE_DEMOD, GL5_ADDR, regs[r], rb, r == 0);
-        dinfo("  gate4 reg[0x%02x]=0x%02x ib=%02x %02x%s\n",
+        sinfo(st, "  gate4 reg[0x%02x]=0x%02x ib=%02x %02x%s\n",
               regs[r], rb[1], rb[0], rb[1],
               gl5_reg_val_valid(rb[1]) ? "" : " (invalid/ack)");
     }
@@ -959,7 +992,7 @@ static int gl5_read_raw(struct lme_state *st, u8 addr, u8 reg,
     ob[4] = st->gl5_read_hint;
     memset(rb, 0, 5);
     ret = lme_usb_talk(st, ob, sizeof(ob), rb, 2);
-    ddbg2("gl5_r85 85 02 %02x %02x %02x ib=%02x %02x %02x %02x %02x pick=0x%02x ret=%d\n",
+    sdbg2(st, "gl5_r85 85 02 %02x %02x %02x ib=%02x %02x %02x %02x %02x pick=0x%02x ret=%d\n",
           ob[2], reg, ob[4], rb[0], rb[1], rb[2], rb[3], rb[4],
           gl5_pick_reg_data(rb), ret);
     return ret;
@@ -974,7 +1007,7 @@ static int gl5_read_win(struct lme_state *st, u8 reg, u8 *val)
     ret = gl5_read_raw(st, GL5_ADDR, reg, rb, false);
     if (ret == 0)
         *val = gl5_pick_reg_data(rb);
-    ddbg2("gl5_read reg=0x%02x ibuf=%02x %02x %02x %02x %02x pick=0x%02x\n",
+    sdbg2(st, "gl5_read reg=0x%02x ibuf=%02x %02x %02x %02x %02x pick=0x%02x\n",
           reg, rb[0], rb[1], rb[2], rb[3], rb[4], *val);
     return ret;
 }
@@ -992,7 +1025,7 @@ static int gl5_write_w32(struct lme_state *st, u8 reg, u8 val)
     ob[4] = val;
     ret = lme_usb_talk(st, ob, 5, rb, 4);
     st->gl5_read_hint = val;
-    ddbg2("gl5_w32 05 04 32 %02x %02x ack=0x%02x ret=%d\n",
+    sdbg2(st, "gl5_w32 05 04 32 %02x %02x ack=0x%02x ret=%d\n",
           reg, val, rb[0], ret);
     return ret;
 }
@@ -1009,7 +1042,7 @@ static int gl5_write_win(struct lme_state *st, u8 reg, u8 val)
 {
     int ret = gl5_write_w32(st, reg, val);
 
-    dinfo("gl5_w 05 04 32 %02x %02x ret=%d\n", reg, val, ret);
+    sinfo(st, "gl5_w 05 04 32 %02x %02x ret=%d\n", reg, val, ret);
     return ret;
 }
 
@@ -1065,7 +1098,7 @@ static void __maybe_unused gl5_dump_regs(struct lme_state *st, const char *tag)
     gl5_read_win(st, GL5_R_37, &r37);
     gl5_read_win(st, GL5_R_7E, &r7e);
     gl5_read_win(st, GL5_R_STRENGTH, &r4b);
-    dinfo("GL5_DUMP [%s]: 01=%02x 03=%02x 04=%02x 07=%02x 37=%02x 7e=%02x 4b=%02x\n",
+    sinfo(st, "GL5_DUMP [%s]: 01=%02x 03=%02x 04=%02x 07=%02x 37=%02x 7e=%02x 4b=%02x\n",
           tag, r01, r03, r04, r07, r37, r7e, r4b);
 }
 
@@ -1075,7 +1108,7 @@ static void post_c0_read_4b(struct lme_state *st, int step, const char *action)
     u8 r4b = 0xff;
 
     gl5_read_win(st, GL5_R_STRENGTH, &r4b);
-    dinfo("post_c0 step %d: %s → 4b=0x%02x\n", step, action, r4b);
+    sinfo(st, "post_c0 step %d: %s → 4b=0x%02x\n", step, action, r4b);
 }
 
 /*
@@ -1096,14 +1129,14 @@ static void __maybe_unused gl5_offset_probe(struct lme_state *st, const char *ta
     int t, n;
     u8 rb[5];
 
-    dinfo("=== offset_probe [%s] cmd09_before=%d ===\n", tag, flush);
+    sinfo(st, "=== offset_probe [%s] cmd09_before=%d ===\n", tag, flush);
     for (t = 0; t < (int)ARRAY_SIZE(targets); t++) {
         for (n = 0; n < 5; n++) {
             if (gl5_read_raw(st, GL5_ADDR, targets[t].reg, rb, flush))
-                dinfo("  reg[0x%s] #%d READ_FAIL (%s)\n",
+                sinfo(st, "  reg[0x%s] #%d READ_FAIL (%s)\n",
                       targets[t].name, n, targets[t].expect);
             else
-                dinfo("  reg[0x%s] #%d ibuf=%02x %02x %02x %02x %02x"
+                sinfo(st, "  reg[0x%s] #%d ibuf=%02x %02x %02x %02x %02x"
                       " | b1=0x%02x b2=0x%02x (%s)\n",
                       targets[t].name, n,
                       rb[0], rb[1], rb[2], rb[3], rb[4],
@@ -1158,7 +1191,7 @@ static int gl5_write_alt_05(struct lme_state *st, u8 reg, u8 val)
     ob[3] = reg;
     ob[4] = val;
     ret = lme_usb_talk(st, ob, 5, rb, 4);
-    dinfo("gl5_alt_w 05 04 36 %02x %02x ack=0x%02x ret=%d\n",
+    sinfo(st, "gl5_alt_w 05 04 36 %02x %02x ack=0x%02x ret=%d\n",
           reg, val, rb[0], ret);
     return ret;
 }
@@ -1178,7 +1211,7 @@ static int gl5_read_alt_05(struct lme_state *st, u8 reg, u8 *val)
     ret = lme_usb_talk(st, ob, 4, rb, 5);
     if (ret == 0)
         *val = gl5_pick_reg_data(rb);
-    dinfo("gl5_alt_r 85 02 36 %02x → 0x%02x ib=%02x %02x ret=%d\n",
+    sinfo(st, "gl5_alt_r 85 02 36 %02x → 0x%02x ib=%02x %02x ret=%d\n",
           reg, *val, rb[0], rb[1], ret);
     return ret;
 }
@@ -1194,7 +1227,7 @@ static int gl5_write_alt_gate(struct lme_state *st, u8 reg, u8 val)
     ob[3] = reg;
     ob[4] = val;
     ret = lme_usb_talk(st, ob, 5, rb, 4);
-    dinfo("gl5_alt_gate 04 03 36 %02x %02x ack=0x%02x ret=%d\n",
+    sinfo(st, "gl5_alt_gate 04 03 36 %02x %02x ack=0x%02x ret=%d\n",
           reg, val, rb[0], ret);
     return ret;
 }
@@ -1207,7 +1240,7 @@ static void gl5_mpeg_ts_mode(struct lme_state *st)
     gl5_write_alt_gate(st, 0xC2, c2);
     msleep(5);
     gl5_read_alt_05(st, 0xC2, &vc2);
-    dinfo("GL5 C2: wrote 04 03 36 C2 %02x, read → C2=0x%02x 1F pending\n", c2, vc2);
+    sinfo(st, "GL5 C2: wrote 04 03 36 C2 %02x, read → C2=0x%02x 1F pending\n", c2, vc2);
 }
 
 /* CSV Seq 1061: 05 04 36 C5 06 — no tail suffix, no C5=01 follow-up */
@@ -1223,8 +1256,8 @@ static void gl5_ftm_ts_route_c5(struct lme_state *st)
     st->ftm_c5_valid = true;
 
     gl5_read_alt_05(st, 0xC2, &vc2);
-    dinfo("FTM C5 done: C2=0x%02x (05 04 36 C5 06, no tail)\n", vc2);
-    dinfo("FTM TS route: C5=06 @ %lld ns\n", ktime_to_ns(st->ftm_c5_done));
+    sinfo(st, "FTM C5 done: C2=0x%02x (05 04 36 C5 06, no tail)\n", vc2);
+    sinfo(st, "FTM TS route: C5=06 @ %lld ns\n", ktime_to_ns(st->ftm_c5_done));
 }
 
 static void gl5_ftm_soft_reset(struct lme_state *st)
@@ -1244,7 +1277,7 @@ static void gl5_ftm_log_4b_step(struct lme_state *st, const char *step)
     gl5_read_win(st, GL5_R_7E, &v7e);
     gl5_read_win(st, GL5_R_7D, &v7d);
     gl5_read_win(st, GL5_R_07, &v07);
-    dinfo("FTM post-lock after %s: 07=0x%02x 4b=0x%02x a4=0x%02x 7e=0x%02x 7d=0x%02x%s\n",
+    sinfo(st, "FTM post-lock after %s: 07=0x%02x 4b=0x%02x a4=0x%02x 7e=0x%02x 7d=0x%02x%s\n",
           step, v07, v4b, va4, v7e, v7d,
           ((v4b & 0x80) && (va4 & 0x01)) ? " LOCK" :
           ((v4b & 0x80) && v4b != 0xff) ? " carrier" : " NO-LOCK");
@@ -1326,7 +1359,7 @@ static __maybe_unused int gl5_update_alt_gate(struct lme_state *st, u8 reg, u8 v
     memset(rb, 0, sizeof(rb));
     ret = lme_usb_talk(st, ob, 5, rb, 2);
     cur = (rb[0] == 0x55) ? rb[1] : rb[0];
-    dinfo("gl5_alt_rw gate 84 03 36 %02x 01 (5B out 2B in)"
+    sinfo(st, "gl5_alt_rw gate 84 03 36 %02x 01 (5B out 2B in)"
           " rb=%02x %02x cur=0x%02x ret=%d\n",
           reg, rb[0], rb[1], cur, ret);
 
@@ -1345,7 +1378,7 @@ static __maybe_unused int gl5_update_alt_05(struct lme_state *st, u8 reg, u8 val
     ob[3] = reg;
     memset(rb, 0, sizeof(rb));
     ret = lme_usb_talk(st, ob, 4, rb, 5);
-    dinfo("gl5_alt_r 85 02 36 %02x ibuf=%02x %02x %02x %02x %02x ret=%d\n",
+    sinfo(st, "gl5_alt_r 85 02 36 %02x ibuf=%02x %02x %02x %02x %02x ret=%d\n",
           reg, rb[0], rb[1], rb[2], rb[3], rb[4], ret);
 
     return gl5_write_alt_05(st, reg, val);
@@ -1357,7 +1390,7 @@ static int gl5_update_alt_reg(struct lme_state *st, u8 reg, u8 val)
 
     gl5_read_gate_raw(st, GL5_ALT_ADDR, reg, rb, true);
     cur = rb[1];
-    dinfo("gl5_alt_rw gate 84 03 36 %02x 01 cur=0x%02x\n", reg, cur);
+    sinfo(st, "gl5_alt_rw gate 84 03 36 %02x 01 cur=0x%02x\n", reg, cur);
     return gl5_write_alt_gate(st, reg, val);
 }
 
@@ -1384,7 +1417,7 @@ static int gl5_read(struct lme_state *st, u8 addr, u8 reg, u8 *val)
     ret = gl5_read_raw(st, addr, reg, rb, false);
     if (ret == 0)
         *val = gl5_pick_reg_data(rb);
-    ddbg2("gl5_read addr=0x%02x reg=0x%02x ibuf=%02x %02x %02x %02x %02x"
+    sdbg2(st, "gl5_read addr=0x%02x reg=0x%02x ibuf=%02x %02x %02x %02x %02x"
           " b1=0x%02x b2=0x%02x pick=0x%02x ret=%d\n",
           addr, reg,
           rb[0], rb[1], rb[2], rb[3], rb[4],
@@ -1425,7 +1458,7 @@ static void __maybe_unused lme_bridge_windows_init(struct lme_state *st)
     msleep(20);
     lme_usb_talk(st, cmd82, sizeof(cmd82), NULL, 0);
     msleep(20);
-    dinfo("bridge windows init done\n");
+    sinfo(st, "bridge windows init done\n");
 }
 
 /* vendorgl5 dtmb_wait_usb_ready: 06 00 唤醒桥 */
@@ -1441,7 +1474,7 @@ static int __maybe_unused lme_wait_usb_ready(struct lme_state *st)
         msleep(50);
         elapsed += 50;
     }
-    dinfo("wait_usb_ready timeout ret=%d\n", ret);
+    sinfo(st, "wait_usb_ready timeout ret=%d\n", ret);
     return ret;
 }
 
@@ -1460,7 +1493,7 @@ static int gl5_demod_read(struct lme_state *st, u8 reg, u8 *val)
     ret = gl5_read_raw(st, GL5_ADDR, reg, rb, false);
     if (ret == 0)
         *val = gl5_pick_reg_data(rb);
-    dinfo("gl5_demod_r reg=%02x ibuf=%02x %02x %02x %02x %02x val=0x%02x ret=%d\n",
+    sinfo(st, "gl5_demod_r reg=%02x ibuf=%02x %02x %02x %02x %02x val=0x%02x ret=%d\n",
           reg, rb[0], rb[1], rb[2], rb[3], rb[4], *val, ret);
     return ret;
 }
@@ -1471,7 +1504,7 @@ static int gl5_win_detect_and_prep(struct lme_state *st)
     int ret, tries;
     u8 id = 0xff, reset = 0xff;
 
-    dinfo("=== vendorgl5 WinDetect (warm=%d gate=%u) ===\n",
+    sinfo(st, "=== vendorgl5 WinDetect (warm=%d gate=%u) ===\n",
           st->warm_attach, st->active_gate);
 
     gl5_gate_probe_and_select(st, "WinDetect-pre");
@@ -1494,7 +1527,7 @@ static int gl5_win_detect_and_prep(struct lme_state *st)
         msleep(80);
     }
     if (ret)
-        dinfo("WinDetect read chip id reg00 failed after %d tries (warm=%d)\n",
+        sinfo(st, "WinDetect read chip id reg00 failed after %d tries (warm=%d)\n",
               tries, st->warm_attach);
 
     st->win_demod_id = id;
@@ -1502,7 +1535,7 @@ static int gl5_win_detect_and_prep(struct lme_state *st)
     /* LME2510C+GL5 DTMB stick: always GL5 path */
     st->win_mode = 0;
 
-    dinfo("WinDetect chip_id(reg00)=0x%02x reset(reg02)=0x%02x warm=%d → force GL5 mode=%u\n",
+    sinfo(st, "WinDetect chip_id(reg00)=0x%02x reset(reg02)=0x%02x warm=%d → force GL5 mode=%u\n",
           id, reset, st->warm_attach, st->win_mode);
     return 0;
 }
@@ -1521,11 +1554,11 @@ static int gl5_win_mode1_postcfg(struct lme_state *st)
     int ret;
 
     ret = lme_usb_talk(st, seq1, sizeof(seq1), rbuf, sizeof(rbuf));
-    dinfo("WinInit mode1_postcfg e0 ret=%d ack=0x%02x\n", ret, rbuf[0]);
+    sinfo(st, "WinInit mode1_postcfg e0 ret=%d ack=0x%02x\n", ret, rbuf[0]);
     if (ret)
         return ret;
     ret = lme_usb_talk(st, seq2, sizeof(seq2), rbuf, sizeof(rbuf));
-    dinfo("WinInit mode1_postcfg 60 ret=%d ack=0x%02x\n", ret, rbuf[0]);
+    sinfo(st, "WinInit mode1_postcfg 60 ret=%d ack=0x%02x\n", ret, rbuf[0]);
     return ret;
 }
 
@@ -1537,26 +1570,26 @@ static int gl5_win_mode_prepare(struct lme_state *st, const char *tag)
 
     ret = lme_cmd16(st, st->win_mode);
     if (ret) {
-        dinfo("%s cmd16 mode=%u FAILED (%d)\n", tag, st->win_mode, ret);
+        sinfo(st, "%s cmd16 mode=%u FAILED (%d)\n", tag, st->win_mode, ret);
         return ret;
     }
-    dinfo("%s cmd16 mode=%u ok\n", tag, st->win_mode);
+    sinfo(st, "%s cmd16 mode=%u ok\n", tag, st->win_mode);
 
     if (st->win_mode == 1) {
         ret = gl5_demod_read(st, 0x32, &probe);
         if (ret) {
-            dinfo("%s mode1 prime FAILED (%d)\n", tag, ret);
+            sinfo(st, "%s mode1 prime FAILED (%d)\n", tag, ret);
             return ret;
         }
-        dinfo("%s mode1 prime sel0x32=0x%02x\n", tag, probe);
+        sinfo(st, "%s mode1 prime sel0x32=0x%02x\n", tag, probe);
     }
 
     ret = gl5_win_write_e_mode(st, 0xe0);
     if (ret) {
-        dinfo("%s write E0 FAILED (%d)\n", tag, ret);
+        sinfo(st, "%s write E0 FAILED (%d)\n", tag, ret);
         return ret;
     }
-    dinfo("%s write reg[01]=0xe0 ok\n", tag);
+    sinfo(st, "%s write reg[01]=0xe0 ok\n", tag);
     return 0;
 }
 
@@ -1567,18 +1600,18 @@ static int gl5_win_mode_finalize(struct lme_state *st, const char *tag)
 
     ret = gl5_win_write_e_mode(st, 0x60);
     if (ret) {
-        dinfo("%s write 60 FAILED (%d)\n", tag, ret);
+        sinfo(st, "%s write 60 FAILED (%d)\n", tag, ret);
         return ret;
     }
-    dinfo("%s write reg[01]=0x60 ok\n", tag);
+    sinfo(st, "%s write reg[01]=0x60 ok\n", tag);
 
     if (st->win_mode == 1) {
         ret = gl5_win_mode1_postcfg(st);
         if (ret) {
-            dinfo("%s mode1 postcfg FAILED (%d)\n", tag, ret);
+            sinfo(st, "%s mode1 postcfg FAILED (%d)\n", tag, ret);
             return ret;
         }
-        dinfo("%s mode1 postcfg ok\n", tag);
+        sinfo(st, "%s mode1 postcfg ok\n", tag);
     }
     return 0;
 }
@@ -1594,7 +1627,7 @@ static void __maybe_unused gl5_activate(struct lme_state *st)
     u8 v00, v07, v4b, va4, id_post = 0xff;
     int ret, tries;
 
-    dinfo("=== vendorgl5 full WinInit (probe path warm=%d) ===\n",
+    sinfo(st, "=== vendorgl5 full WinInit (probe path warm=%d) ===\n",
           st->warm_attach);
 
     if (!st->active_gate)
@@ -1602,24 +1635,24 @@ static void __maybe_unused gl5_activate(struct lme_state *st)
 
     ret = gl5_win_detect_and_prep(st);
     if (ret)
-        dinfo("WinDetect failed (%d), continuing with GL5 mode=0\n", ret);
+        sinfo(st, "WinDetect failed (%d), continuing with GL5 mode=0\n", ret);
 
     ret = gl5_win_mode_prepare(st, "WinInit");
     if (ret)
-        derr("WinInit mode prepare failed (%d)\n", ret);
+        serr(st, "WinInit mode prepare failed (%d)\n", ret);
 
     max2165_init(st);
 
     ret = gl5_win_mode_finalize(st, "WinInit");
     if (ret)
-        derr("WinInit mode finalize failed (%d)\n", ret);
+        serr(st, "WinInit mode finalize failed (%d)\n", ret);
 
     /*
      * Windows bridge uses 05 04 01 32 e0/60 as path select; vendorgl5 only
      * sends this for win_mode==1, but GL5 sticks may need it when detect fails.
      */
     ret = gl5_win_mode1_postcfg(st);
-    dinfo("WinInit unconditional mode1_postcfg ret=%d\n", ret);
+    sinfo(st, "WinInit unconditional mode1_postcfg ret=%d\n", ret);
 
     /* Retry chip_id AFTER e0/60/postcfg (not only before cmd16) */
     for (tries = 0; tries < 8; tries++) {
@@ -1627,7 +1660,7 @@ static void __maybe_unused gl5_activate(struct lme_state *st)
             break;
         msleep(80);
     }
-    dinfo("WinDetect POST-postcfg chip_id(reg00)=0x%02x (pre-cmd16 was 0x%02x warm=%d)\n",
+    sinfo(st, "WinDetect POST-postcfg chip_id(reg00)=0x%02x (pre-cmd16 was 0x%02x warm=%d)\n",
           id_post, st->win_demod_id, st->warm_attach);
     if (gl5_chip_id_valid(id_post))
         st->win_demod_id = id_post;
@@ -1638,7 +1671,7 @@ static void __maybe_unused gl5_activate(struct lme_state *st)
     gl5_demod_read(st, GL5_R_07, &v07);
     gl5_demod_read(st, GL5_R_STRENGTH, &v4b);
     gl5_demod_read(st, GL5_R_STATUS, &va4);
-    dinfo("WinInit DONE gate=%u: chip_id(00)=0x%02x reg[07]=0x%02x "
+    sinfo(st, "WinInit DONE gate=%u: chip_id(00)=0x%02x reg[07]=0x%02x "
           "4b=0x%02x a4=0x%02x mode=%u id=0x%02x warm=%d\n",
           st->active_gate, v00, v07, v4b, va4, st->win_mode,
           st->win_demod_id, st->warm_attach);
@@ -1679,12 +1712,12 @@ static int __maybe_unused gl5_write_verify(struct lme_state *st, u8 reg, u8 val)
     msleep(5);   /* 增加等待时间确保写入稳定 */
     ret = gl5_read(st, GL5_ADDR, reg, &readback);
     if (ret) {
-        derr("gl5_verify: read reg[0x%02x] 失败 ret=%d\n", reg, ret);
+        serr(st, "gl5_verify: read reg[0x%02x] 失败 ret=%d\n", reg, ret);
         return ret;
     }
 
     /* 无论成功失败都打印，方便对比 */
-    dinfo("gl5_verify: reg[0x%02x] 写0x%02x 读回0x%02x %s\n",
+    sinfo(st, "gl5_verify: reg[0x%02x] 写0x%02x 读回0x%02x %s\n",
           reg, val, readback,
           (readback == val) ? "✓" : "✗ 未生效!");
 
@@ -1707,7 +1740,7 @@ static int win3_cmd(struct lme_state *st, const u8 *cmd, int len,
     if (len == 5 && cmd[0] == 0x05 && cmd[2] == GL5_DEMOD_SEL)
         st->gl5_read_hint = cmd[4];
 
-    dinfo("3csv %-18s ack=%02x %02x ret=%d\n", tag, rb[0], rb[1], ret);
+    sinfo(st, "3csv %-18s ack=%02x %02x ret=%d\n", tag, rb[0], rb[1], ret);
     return ret;
 }
 
@@ -1722,7 +1755,7 @@ static int win3_read85(struct lme_state *st, u8 sel, u8 reg, u8 hint,
     ret = lme_usb_talk(st, cmd, sizeof(cmd), rb, 2);
     if (val)
         *val = (rb[0] == 0x55) ? rb[1] : 0;
-    dinfo("3csv %-18s 85 02 %02x %02x %02x -> %02x %02x ret=%d\n",
+    sinfo(st, "3csv %-18s 85 02 %02x %02x %02x -> %02x %02x ret=%d\n",
           tag, sel, reg, hint, rb[0], rb[1], ret);
     return ret;
 }
@@ -1738,7 +1771,7 @@ static int win3_read84(struct lme_state *st, u8 sel, u8 reg, u8 suffix,
     ret = lme_usb_talk(st, cmd, sizeof(cmd), rb, 2);
     if (val)
         *val = (rb[0] == 0x55) ? rb[1] : 0;
-    dinfo("3csv %-18s 84 03 %02x %02x %02x -> %02x %02x ret=%d\n",
+    sinfo(st, "3csv %-18s 84 03 %02x %02x %02x -> %02x %02x ret=%d\n",
           tag, sel, reg, suffix, rb[0], rb[1], ret);
     return ret;
 }
@@ -1771,7 +1804,7 @@ static void win3_probe_init(struct lme_state *st)
     static const u8 w0c00[] = { 0x05, 0x04, 0x32, 0x0c, 0x00 };
     static const u8 w071c[] = { 0x05, 0x04, 0x32, 0x07, 0x1c };
 
-    dinfo("=== 3csv strict probe init ===\n");
+    sinfo(st, "=== 3csv strict probe init ===\n");
     win3_read85(st, 0x32, 0x00, 0x00, "chip#1", &id);
     win3_cmd(st, cmd16, sizeof(cmd16), 2, "cmd16");
     win3_read85(st, 0x32, 0x00, 0x00, "chip#2", &id);
@@ -1812,13 +1845,13 @@ static void win3_probe_init(struct lme_state *st)
         win3_read84(st, 0xc0, 0x06, 0x01, "c0.06 PLL", &v06);
         win3_read84(st, 0xc0, 0x08, 0x01, "c0.08 SHDN", &v08);
         win3_read84(st, 0xc0, 0x09, 0x01, "c0.09 VCO", &v09);
-        dinfo("MAX2165: NDIV=0x%02x TF=0x%02x LNA=0x%02x PLL=0x%02x SHDN=0x%02x VCO=0x%02x\n",
+        sinfo(st, "MAX2165: NDIV=0x%02x TF=0x%02x LNA=0x%02x PLL=0x%02x SHDN=0x%02x VCO=0x%02x\n",
               v00, v04, v05, v06, v08, v09);
     }
 
     st->win_demod_id = id;
     st->win_mode = 0;
-    dinfo("3csv probe init done chip_id=0x%02x reset=0x%02x\n", id, reset);
+    sinfo(st, "3csv probe init done chip_id=0x%02x reset=0x%02x\n", id, reset);
 }
 
 /* ================================================================== */
@@ -1829,20 +1862,20 @@ static int gl5_init(struct lme_state *st)
 {
     u8 v07 = 0, v09, v4b, va4;
 
-    dinfo("GL5 init 开始\n");
+    sinfo(st, "GL5 init 开始\n");
 
     win3_probe_init(st);
 
     gl5_read(st, GL5_ADDR, GL5_R_09,       &v09);
     gl5_read(st, GL5_ADDR, GL5_R_STRENGTH, &v4b);
     gl5_read(st, GL5_ADDR, GL5_R_STATUS,   &va4);
-    dinfo("GL5 复位默认值: reg[07]=0x%02x reg[09]=0x%02x "
+    sinfo(st, "GL5 复位默认值: reg[07]=0x%02x reg[09]=0x%02x "
           "reg[4b]=0x%02x reg[a4]=0x%02x\n",
           v07, v09, v4b, va4);
 
     /* 再读一次确认 */
     gl5_read(st, GL5_ADDR, GL5_R_07, &v07);
-    dinfo("GL5 init 完成: reg[07]=0x%02x (期望0x1c)\n", v07);
+    sinfo(st, "GL5 init 完成: reg[07]=0x%02x (期望0x1c)\n", v07);
 
     return 0;
 }
@@ -1872,7 +1905,7 @@ static void gl5_demod_route_locked(struct lme_state *st)
     gl5_read_win(st, GL5_R_03, &r03);
     gl5_read_win(st, GL5_R_04, &r04);
     gl5_read_win(st, GL5_R_37, &r37);
-    dinfo("demod route locked: 7e/C5/04/37 readback 03=0x%02x 04=0x%02x 37=0x%02x\n",
+    sinfo(st, "demod route locked: 7e/C5/04/37 readback 03=0x%02x 04=0x%02x 37=0x%02x\n",
           r03, r04, r37);
 }
 
@@ -1907,7 +1940,7 @@ static void gl5_demod_route_arm(struct lme_state *st)
     gl5_write_win3(st, GL5_R_RESET, 0x01);
     msleep(10);
     msleep(100);
-    dinfo("demod route arm: full vendorgl5 (C2+reset+04/37+reset)\n");
+    sinfo(st, "demod route arm: full vendorgl5 (C2+reset+04/37+reset)\n");
 }
 
 static int gl5_win_start_demod(struct lme_state *st)
@@ -1921,12 +1954,12 @@ static int gl5_win_start_demod(struct lme_state *st)
     if (locked) {
         gl5_read_win(st, GL5_R_STRENGTH, &v4b);
         gl5_read_win(st, GL5_R_STATUS, &va4);
-        dinfo("win_start_demod: pre-route LOCK 4b=0x%02x a4=0x%02x\n", v4b, va4);
+        sinfo(st, "win_start_demod: pre-route LOCK 4b=0x%02x a4=0x%02x\n", v4b, va4);
         gl5_mpeg_ts_mode(st);
         gl5_demod_route_locked(st);
         gl5_read_win(st, GL5_R_STRENGTH, &v4b);
         gl5_read_win(st, GL5_R_STATUS, &va4);
-        dinfo("win_start_demod: post-route 4b=0x%02x a4=0x%02x → enable_ts_locked\n",
+        sinfo(st, "win_start_demod: post-route 4b=0x%02x a4=0x%02x → enable_ts_locked\n",
               v4b, va4);
         gl5_enable_ts_locked(st);
         gl5_ts_hw_regs_log(st, "post-enable_ts_locked");
@@ -1945,7 +1978,7 @@ static int gl5_win_start_demod(struct lme_state *st)
     }
     if (!(v4b & 0x80)) {
         gl5_read(st, GL5_ADDR, GL5_R_STATUS, &va4);
-        dinfo("win_start_demod: no carrier 4b=0x%02x a4=0x%02x\n", v4b, va4);
+        sinfo(st, "win_start_demod: no carrier 4b=0x%02x a4=0x%02x\n", v4b, va4);
         return 0;
     }
 
@@ -1957,14 +1990,14 @@ static int gl5_win_start_demod(struct lme_state *st)
     }
     if (!(va4 & 0x01)) {
         gl5_read(st, GL5_ADDR, GL5_R_STRENGTH, &v4b);
-        dinfo("win_start_demod: carrier ok, no lock 4b=0x%02x a4=0x%02x\n",
+        sinfo(st, "win_start_demod: carrier ok, no lock 4b=0x%02x a4=0x%02x\n",
               v4b, va4);
         return 0;
     }
 
     gl5_read(st, GL5_ADDR, GL5_R_STRENGTH, &v4b);
     gl5_read(st, GL5_ADDR, GL5_R_STATUS, &va4);
-    dinfo("win_start_demod: LOCK 4b=0x%02x a4=0x%02x\n", v4b, va4);
+    sinfo(st, "win_start_demod: LOCK 4b=0x%02x a4=0x%02x\n", v4b, va4);
 
     gl5_read(st, GL5_ADDR, 0xa2, &va2);
     gl5_write_win3(st, GL5_R_7D, va2);
@@ -1988,13 +2021,13 @@ stream_start:
         gl5_ts_hw_regs_log(st, "post-bridge");
         st->ts_stream_started = true;
         st->ts_bridge_pending = false;
-        dinfo("win_start_demod: stream_restart (URB up)\n");
+        sinfo(st, "win_start_demod: stream_restart (URB up)\n");
     } else if (st->ts_stream_started) {
         st->ts_bridge_pending = false;
-        dinfo("win_start_demod: TS primed (URB+06 in enable_ts window)\n");
+        sinfo(st, "win_start_demod: TS primed (URB+06 in enable_ts window)\n");
     } else {
         st->ts_bridge_pending = !st->gl5_ts_enabled;
-        dinfo("win_start_demod: %s (no feed yet)\n",
+        sinfo(st, "win_start_demod: %s (no feed yet)\n",
               st->gl5_ts_enabled ? "TS enabled, wait start_feed" :
               "bridge pending");
     }
@@ -2023,7 +2056,7 @@ static void gl5_ts_hw_regs_log(struct lme_state *st, const char *tag)
     gl5_read_win(st, GL5_R_7D, &v7d);
     gl5_read_win(st, GL5_R_7E, &v7e);
     gl5_read_alt_05(st, 0xC2, &vc2);
-    dinfo("TS_hw_regs [%s]: 00=0x%02x 06=0x%02x 1F=0x%02x 20=0x%02x "
+    sinfo(st, "TS_hw_regs [%s]: 00=0x%02x 06=0x%02x 1F=0x%02x 20=0x%02x "
           "C2=0x%02x 7d=0x%02x 7e=0x%02x\n",
           tag, v00, v06, v1f, v20, vc2, v7d, v7e);
 }
@@ -2036,12 +2069,12 @@ static __maybe_unused int gl5_enable_ts_wait_lock(struct lme_state *st)
     gl5_enable_ts(st);
     for (n = 0; n < 120; n++) {
         if (gl5_hw_locked(st)) {
-            dinfo("GL5 TS route: lock restored after %d ms\n", n * 25);
+            sinfo(st, "GL5 TS route: lock restored after %d ms\n", n * 25);
             return 0;
         }
         msleep(25);
     }
-    dinfo("GL5 TS route: lock NOT restored after enable_ts\n");
+    sinfo(st, "GL5 TS route: lock NOT restored after enable_ts\n");
     return -ETIMEDOUT;
 }
 
@@ -2075,7 +2108,7 @@ static void gl5_log_ts_regs(struct lme_state *st, const char *tag)
     gl5_read_win(st, GL5_R_STATUS, &va4);
     gl5_read_win(st, GL5_R_7E, &v7e);
     gl5_read_win(st, GL5_R_7D, &v7d);
-    dinfo("GL5 [%s]: 07=0x%02x 4b=0x%02x a4=0x%02x 7e=0x%02x 7d=0x%02x%s\n",
+    sinfo(st, "GL5 [%s]: 07=0x%02x 4b=0x%02x a4=0x%02x 7e=0x%02x 7d=0x%02x%s\n",
           tag, v07, v4b, va4, v7e, v7d, gl5_lock_hint(v4b, va4));
 }
 
@@ -2087,7 +2120,7 @@ static void gl5_log_iface_regs(struct lme_state *st, const char *tag)
     gl5_read_win(st, 0x01, &r01);
     gl5_read_win(st, GL5_R_03, &r03);
     gl5_read_win(st, GL5_R_07, &r07);
-    dinfo("GL5 iface [%s]: reg[01]=0x%02x reg[03]=0x%02x reg[07]=0x%02x "
+    sinfo(st, "GL5 iface [%s]: reg[01]=0x%02x reg[03]=0x%02x reg[07]=0x%02x "
           "(FTM ref post-C0: 01=0x01 03=0x01 07=0x1c)\n",
           tag, r01, r03, r07);
 }
@@ -2103,7 +2136,7 @@ static void lme_ts_bridge_log_lock(struct lme_state *st, const char *ctx, const 
 static bool lme_ts_should_use_report2(const struct lme_state *st, const char *ctx)
 {
     if (dtmb_ftm602_handshake > 0) {
-        dinfo("TS %s: forcing report2 handshake via module param (A4=0x%02x A2=0x%02x 4B=0x%02x freq=%u)\n",
+        sinfo(st, "TS %s: forcing report2 handshake via module param (A4=0x%02x A2=0x%02x 4B=0x%02x freq=%u)\n",
               ctx, st->ftm_last_a4, st->ftm_last_a2, st->ftm_last_4b,
               st->tuned_freq_hz);
         return true;
@@ -2131,7 +2164,7 @@ static void lme_hw_pid_program(struct lme_state *st)
     if (!pid_filter || st->hw_full_ts || st->hw_pid_overflow ||
         st->hw_pid_cnt == 0 || st->hw_pid_cnt > LME_HW_PID_MAX) {
         lme_usb_talk(st, all, sizeof(all), rb, 1);
-        ddbg("hw pid: pass all (filter=%d full=%d cnt=%d ovf=%d)\n",
+        sdbg(st, "hw pid: pass all (filter=%d full=%d cnt=%d ovf=%d)\n",
              pid_filter, st->hw_full_ts, st->hw_pid_cnt, st->hw_pid_overflow);
         goto out;
     }
@@ -2145,7 +2178,7 @@ static void lme_hw_pid_program(struct lme_state *st)
 
         lme_usb_talk(st, b, sizeof(b), rb, 1);
     }
-    ddbg("hw pid: %d pid(s) programmed\n", st->hw_pid_cnt);
+    sdbg(st, "hw pid: %d pid(s) programmed\n", st->hw_pid_cnt);
 out:
     mutex_unlock(&st->hw_pid_mutex);
 }
@@ -2217,14 +2250,14 @@ static int lme_ts_csv_stream_handshake(struct lme_state *st, const char *ctx)
 
     for (step = 1; step <= 2; step++) {
         ret = lme_usb_talk(st, all_pids, sizeof(all_pids), rb, 1);
-        dinfo("TS %s: all_pids#%d ack=%02x ret=%d\n", ctx, step,
+        sinfo(st, "TS %s: all_pids#%d ack=%02x ret=%d\n", ctx, step,
               ret == 0 ? rb[0] : 0, ret);
     }
     /* narrow to the wanted PIDs (no-op/all-pass when nothing is registered) */
     lme_hw_pid_program(st);
 
     ret = lme_usb_talk(st, stream_on, sizeof(stream_on), rb, 1);
-    dinfo("TS %s: 06_00 ack=%02x ret=%d\n", ctx, ret == 0 ? rb[0] : 0, ret);
+    sinfo(st, "TS %s: 06_00 ack=%02x ret=%d\n", ctx, ret == 0 ? rb[0] : 0, ret);
     return ret;
 }
 
@@ -2244,18 +2277,18 @@ static void __maybe_unused lme_ts_bridge_06_burst(struct lme_state *st)
         if (i == 0 && st->ftm_c5_valid) {
             s64 us = ktime_us_delta(t0, st->ftm_c5_done);
 
-            dinfo("FTM timing: first 06 00 at +%lld us after C5 (FTM ref ~ms–s)\n", us);
+            sinfo(st, "FTM timing: first 06 00 at +%lld us after C5 (FTM ref ~ms–s)\n", us);
         }
         lme_ts_send_stream_on(st);
         if (i < 5 || i == LME_TS_BRIDGE_ON_CNT - 1)
-            dinfo("TS 06 00 burst[%d/%d] t+%lld us\n", i + 1,
+            sinfo(st, "TS 06 00 burst[%d/%d] t+%lld us\n", i + 1,
                   LME_TS_BRIDGE_ON_CNT,
                   st->ftm_c5_valid ?
                   ktime_us_delta(ktime_get(), st->ftm_c5_done) : 0LL);
         msleep(LME_TS_KEEPALIVE_MS);
     }
     lme_ts_keepalive_start(st);
-    dinfo("TS 06 00: sent %d × %dms, keepalive every %dms\n",
+    sinfo(st, "TS 06 00: sent %d × %dms, keepalive every %dms\n",
           LME_TS_BRIDGE_ON_CNT, LME_TS_KEEPALIVE_MS, LME_TS_KEEPALIVE_MS);
     gl5_log_ts_regs(st, "post-06-burst");
 }
@@ -2284,7 +2317,7 @@ static void gl5_ftm_post_c0(struct lme_state *st)
     static const u8 wc506[] = { 0x05, 0x04, 0x36, 0xc5, 0x06 };
     static const u8 w7d71[] = { 0x05, 0x04, 0x32, 0x7d, 0x71 };
 
-    dinfo("=== Windows FTM post-C0 ===\n");
+    sinfo(st, "=== Windows FTM post-C0 ===\n");
     use_short_path = gl5_use_short_ftm_path(st);
     st->ftm_last_4b = 0;
     st->ftm_last_a4 = 0;
@@ -2322,10 +2355,10 @@ static void gl5_ftm_post_c0(struct lme_state *st)
     win3_cmd(st, w0201, sizeof(w0201), 1, "ftm 02=01");
 
     if (use_short_path) {
-        dinfo("FTM path: short lock path for %u Hz\n", st->tuned_freq_hz);
+        sinfo(st, "FTM path: short lock path for %u Hz\n", st->tuned_freq_hz);
         n = gl5_ftm_short_lock_probe(st, &val);
     } else {
-        dinfo("FTM path: full 626-style lock path for %u Hz\n", st->tuned_freq_hz);
+        sinfo(st, "FTM path: full 626-style lock path for %u Hz\n", st->tuned_freq_hz);
         for (n = 0; n < 25; n++) {
             win3_read85(st, 0x32, 0x4b, 0x01, "ftm poll 4b", &val);
             if (val & 0x80)
@@ -2333,7 +2366,7 @@ static void gl5_ftm_post_c0(struct lme_state *st)
             msleep(32);
         }
         st->ftm_last_4b = val;
-        dinfo("FTM 4b poll: 0x%02x after %d tries\n", val, n + 1);
+        sinfo(st, "FTM 4b poll: 0x%02x after %d tries\n", val, n + 1);
 
         win3_read85(st, 0x32, 0x04, 0x01, "ftm 04 post", NULL);
         win3_read85(st, 0x32, 0x37, 0x01, "ftm 37 post", NULL);
@@ -2355,13 +2388,13 @@ static void gl5_ftm_post_c0(struct lme_state *st)
         }
     }
     st->ftm_last_a4 = val;
-    dinfo("FTM A4 stage final: 0x%02x after %d tries\n", val, n + 1);
+    sinfo(st, "FTM A4 stage final: 0x%02x after %d tries\n", val, n + 1);
 
     /* Step 32-34: read A2, read 7E, 7E=00 */
     usleep_range(1000, 2000);
     win3_read85(st, 0x32, 0xa2, 0x01, "ftm a2", &val);
     st->ftm_last_a2 = val;
-    dinfo("FTM A2: 0x%02x\n", val);
+    sinfo(st, "FTM A2: 0x%02x\n", val);
     win3_read85(st, 0x32, 0x7e, 0x01, "ftm 7e final", NULL);
     win3_cmd(st, w7e00, sizeof(w7e00), 1, "ftm 7e=00");
 
@@ -2393,16 +2426,16 @@ static void gl5_ftm_post_c0(struct lme_state *st)
      */
     if (gl5_prime_ts_inside_ftm(st)) {
         if (lme_ts_prime_after_enable_ts(st) == 0)
-            dinfo("FTM post-C0: TS prime moved into tune window\n");
+            sinfo(st, "FTM post-C0: TS prime moved into tune window\n");
         else
-            derr("FTM post-C0: TS prime in tune window failed\n");
+            serr(st, "FTM post-C0: TS prime in tune window failed\n");
     } else {
         st->ts_stream_started = false;
         st->ts_bridge_pending = true;
-        dinfo("FTM post-C0: short-path freq, defer all_pids/06_00 to start_feed\n");
+        sinfo(st, "FTM post-C0: short-path freq, defer all_pids/06_00 to start_feed\n");
     }
 
-    dinfo("=== FTM post-C0 done ===\n");
+    sinfo(st, "=== FTM post-C0 done ===\n");
 }
 
 /* CSV TS bridge (602.csv / 6262.csv): all_pids×2 + 06_00, each ack IN 88 */
@@ -2411,17 +2444,17 @@ static void lme_ts_bridge_stream_cmds(struct lme_state *st, const char *ctx)
     if (lme_ts_should_use_report2(st, ctx)) {
         int ret;
         ret = lme_ftm602_report2_handshake(st, ctx);
-        dinfo("TS %s: report2 handshake ret=%d\n", ctx, ret);
+        sinfo(st, "TS %s: report2 handshake ret=%d\n", ctx, ret);
         st->ts_stream_started = (ret == 0);
         st->ts_bridge_pending = false;
-        dinfo("TS %s: done, expect TS on EP 0x%02x\n", ctx, LME_EP_TS_IN);
+        sinfo(st, "TS %s: done, expect TS on EP 0x%02x\n", ctx, LME_EP_TS_IN);
         return;
     }
     lme_ts_csv_stream_handshake(st, ctx);
 
     st->ts_stream_started = true;
     st->ts_bridge_pending = false;
-    dinfo("TS %s: done, expect TS on EP 0x%02x\n", ctx, LME_EP_TS_IN);
+    sinfo(st, "TS %s: done, expect TS on EP 0x%02x\n", ctx, LME_EP_TS_IN);
 }
 
 /* Alt 1 + clear_halt only — before URB submit (never set_interface after URBs) */
@@ -2431,9 +2464,9 @@ static void lme_ts_bridge_set_alt(struct lme_state *st)
 
     if (!lme_ts_alt1_active(st)) {
         ret = usb_set_interface(st->udev, 0, 1);
-        dinfo("TS bridge: set_interface(0,1) ret=%d (before URBs)\n", ret);
+        sinfo(st, "TS bridge: set_interface(0,1) ret=%d (before URBs)\n", ret);
     } else {
-        dinfo("TS bridge: already alt 1\n");
+        sinfo(st, "TS bridge: already alt 1\n");
     }
 }
 
@@ -2471,7 +2504,7 @@ static int lme_ts_prime_after_enable_ts(struct lme_state *st)
     unsigned int prime_delay_ms;
 
     if (st->ts_stream_started) {
-        dinfo("TS prime: already started\n");
+        sinfo(st, "TS prime: already started\n");
         return 0;
     }
 
@@ -2479,7 +2512,7 @@ static int lme_ts_prime_after_enable_ts(struct lme_state *st)
     lme_ts_bridge_set_alt(st);
     ret = lme_ts_start(st);
     if (ret) {
-        derr("TS prime: lme_ts_start %d\n", ret);
+        serr(st, "TS prime: lme_ts_start %d\n", ret);
         return ret;
     }
 
@@ -2488,7 +2521,7 @@ static int lme_ts_prime_after_enable_ts(struct lme_state *st)
         lme_ts_keepalive_start(st);
         st->ts_stream_started = (ret == 0);
         st->ts_bridge_pending = false;
-        dinfo("TS prime: report2 handshake ret=%d within %lld ms of bridge start\n",
+        sinfo(st, "TS prime: report2 handshake ret=%d within %lld ms of bridge start\n",
               ret, ktime_ms_delta(ktime_get(), t0));
         return ret;
     }
@@ -2499,7 +2532,7 @@ static int lme_ts_prime_after_enable_ts(struct lme_state *st)
 
     for (i = 0; i < LME_TS_PRIME_ON_CNT; i++) {
         if (i == 0 && st->ftm_c5_valid)
-            dinfo("TS prime: csv handshake +%lld us after C5\n",
+            sinfo(st, "TS prime: csv handshake +%lld us after C5\n",
                   ktime_us_delta(ktime_get(), st->ftm_c5_done));
     }
 
@@ -2507,7 +2540,7 @@ static int lme_ts_prime_after_enable_ts(struct lme_state *st)
     st->ts_stream_started = true;
     st->ts_bridge_pending = false;
 
-    dinfo("TS prime: delay=%ums, URB+all_pids+06×%d within %lld ms of bridge start\n",
+    sinfo(st, "TS prime: delay=%ums, URB+all_pids+06×%d within %lld ms of bridge start\n",
           prime_delay_ms, LME_TS_PRIME_ON_CNT,
           (s64)ktime_to_ms(ktime_sub(ktime_get(), t0)));
 
@@ -2564,7 +2597,7 @@ static int ts_probe_urb_start(struct lme_state *st)
 
     ret = usb_set_interface(st->udev, 0, 1);
     if (ret)
-        dinfo("TS_probe: set_interface(0,1) ret=%d\n", ret);
+        sinfo(st, "TS_probe: set_interface(0,1) ret=%d\n", ret);
 
     mutex_lock(&st->ts_mutex);
     for (i = 0; i < TS_URB_COUNT; i++) {
@@ -2634,12 +2667,12 @@ static int gl5_ts_enable_probe(struct lme_state *st)
 
     ts_probe_first_step = -1;
     atomic_set(&st->ts_probe_rx, 0);
-    dinfo("TS_probe: begin (post-lock, before TS seq)\n");
+    sinfo(st, "TS_probe: begin (post-lock, before TS seq)\n");
 
     if (!atomic_read(&st->ts_active))
         ts_probe_urb_start(st);
     else
-        dinfo("TS_probe: URBs active (feedcount=%d)\n", st->feedcount);
+        sinfo(st, "TS_probe: URBs active (feedcount=%d)\n", st->feedcount);
 
     bytes = ts_probe_bytes(st);
     ts_probe_log_step(0, "baseline (after lock, before TS seq)", bytes);
@@ -2647,22 +2680,22 @@ static int gl5_ts_enable_probe(struct lme_state *st)
     gl5_read_win(st, GL5_R_A2, &a2);
     bytes = ts_probe_bytes(st);
     ts_probe_log_step(1, "read a2", bytes);
-    dinfo("TS_probe step 1 read a2=0x%02x: TS_bytes=%d\n", a2, bytes);
+    sinfo(st, "TS_probe step 1 read a2=0x%02x: TS_bytes=%d\n", a2, bytes);
 
     gl5_write_win(st, GL5_R_7D, a2);
     bytes = ts_probe_bytes(st);
     ts_probe_log_step(2, "write 7d=a2", bytes);
-    dinfo("TS_probe step 2 write 7d=0x%02x: TS_bytes=%d\n", a2, bytes);
+    sinfo(st, "TS_probe step 2 write 7d=0x%02x: TS_bytes=%d\n", a2, bytes);
 
     gl5_read_win(st, GL5_R_7E, &v7e);
     bytes = ts_probe_bytes(st);
     ts_probe_log_step(3, "read 7e", bytes);
-    dinfo("TS_probe step 3 read 7e=0x%02x: TS_bytes=%d\n", v7e, bytes);
+    sinfo(st, "TS_probe step 3 read 7e=0x%02x: TS_bytes=%d\n", v7e, bytes);
 
     gl5_write_win(st, GL5_R_7E, v7e);
     bytes = ts_probe_bytes(st);
     ts_probe_log_step(4, "write 7e", bytes);
-    dinfo("TS_probe step 4 write 7e=0x%02x: TS_bytes=%d\n", v7e, bytes);
+    sinfo(st, "TS_probe step 4 write 7e=0x%02x: TS_bytes=%d\n", v7e, bytes);
 
     gl5_soft_reset(st);
     bytes = ts_probe_bytes(st);
@@ -2711,9 +2744,9 @@ static int gl5_ts_enable_probe(struct lme_state *st)
     atomic_set(&st->ts_probe_rx, 0);
 
     if (ts_probe_first_step >= 0)
-        dinfo("TS_probe: FIRST TS at step %d\n", ts_probe_first_step);
+        sinfo(st, "TS_probe: FIRST TS at step %d\n", ts_probe_first_step);
     else
-        dinfo("TS_probe: no TS bytes on any step (0-14)\n");
+        sinfo(st, "TS_probe: no TS bytes on any step (0-14)\n");
 
     return ts_probe_first_step;
 }
@@ -2735,9 +2768,9 @@ static int gl5_enable_ts(struct lme_state *st)
      * Soft reset after 7e/7d applies TS route; does not re-search IF.
      */
     if (gl5_hw_locked(st))
-        dinfo("GL5 enable_ts: locked — full FTM post-lock route\n");
+        sinfo(st, "GL5 enable_ts: locked — full FTM post-lock route\n");
     else
-        dinfo("GL5 enable_ts: not locked — FTM post-lock anyway\n");
+        sinfo(st, "GL5 enable_ts: not locked — FTM post-lock anyway\n");
 
     gl5_ftm_post_lock_route(st);
     gl5_ts_hw_regs_log(st, "post-enable_ts");
@@ -2783,7 +2816,7 @@ static int max2165_read_reg(struct lme_state *st, u8 reg, u8 *val)
     ret = lme_usb_talk(st, ob, 5, ib, 4);
     if (ret == 0)
         *val = ib[1];
-    dinfo("max2165_r reg=0x%02x rsp=%02x %02x %02x %02x val=0x%02x\n",
+    sinfo(st, "max2165_r reg=0x%02x rsp=%02x %02x %02x %02x val=0x%02x\n",
           reg, ib[0], ib[1], ib[2], ib[3], *val);
     return ret;
 }
@@ -2839,7 +2872,7 @@ static void max2165_read_rom_table(struct lme_state *st)
     st->max_tf_balun_hi_ref  = dat[1] >> 4;
     st->max_bb_filter_7mhz_cfg = dat[2] & 0x0F;
     st->max_bb_filter_8mhz_cfg = dat[2] >> 4;
-    dinfo("MAX2165 ROM: ntch_l=%x ntch_h=%x balun_l=%x balun_h=%x bb7=%x bb8=%x\n",
+    sinfo(st, "MAX2165 ROM: ntch_l=%x ntch_h=%x balun_l=%x balun_h=%x bb7=%x bb8=%x\n",
           st->max_tf_ntch_low_cfg, st->max_tf_ntch_hi_cfg,
           st->max_tf_balun_low_ref, st->max_tf_balun_hi_ref,
           st->max_bb_filter_7mhz_cfg, st->max_bb_filter_8mhz_cfg);
@@ -2869,7 +2902,7 @@ static int max2165_init(struct lme_state *st)
     /* ROM table read (needed to populate filter/balun fields for later) */
     max2165_read_rom_table(st);
 
-    dinfo("MAX2165 init done (blob-only, osc=%uMHz)\n", st->max_osc_clk);
+    sinfo(st, "MAX2165 init done (blob-only, osc=%uMHz)\n", st->max_osc_clk);
     return 0;
 }
 static void __maybe_unused lme_pre_c0_gl5(struct lme_state *st)
@@ -2923,7 +2956,7 @@ static void __maybe_unused max2165_set_rf(struct lme_state *st, u32 freq_hz)
     tf = (u8)t | (tf_ntch << 4);
     max2165_write_reg(st, MAX_REG_TRACK_FILTER, tf);
 
-    dinfo("MAX2165 set_rf %uHz: ndiv=%u frac=0x%05x tf=0x%02x\n",
+    sinfo(st, "MAX2165 set_rf %uHz: ndiv=%u frac=0x%05x tf=0x%02x\n",
           freq_hz, quotient, fraction, tf);
 }
 
@@ -2931,7 +2964,7 @@ static void __maybe_unused max2165_c0_fixup(struct lme_state *st, const u8 cmd[1
 {
     u8 stat, autotune, vrf;
 
-    dinfo("MAX2165 fixup: NDIV=0x%02x FRAC2=0x%02x FRAC1=0x%02x FRAC0=0x%02x TF=0x%02x\n",
+    sinfo(st, "MAX2165 fixup: NDIV=0x%02x FRAC2=0x%02x FRAC1=0x%02x FRAC0=0x%02x TF=0x%02x\n",
           cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]);
 
     /* Windows uses gate-4 I2C (no cmd09) + C0 for MAX2165.
@@ -2944,12 +2977,12 @@ static void __maybe_unused max2165_c0_fixup(struct lme_state *st, const u8 cmd[1
 
     /* Verify writes took effect */
     max2165_read_reg(st, MAX_REG_NDIV_INT, &vrf);
-    dinfo("  verify NDIV readback=0x%02x (expect 0x%02x)\n", vrf, cmd[2]);
+    sinfo(st, "  verify NDIV readback=0x%02x (expect 0x%02x)\n", vrf, cmd[2]);
 
     msleep(200);
     max2165_read_reg(st, MAX_REG_STATUS, &stat);
     max2165_read_reg(st, MAX_REG_AUTOTUNE, &autotune);
-    dinfo("MAX2165 stat=0x%02x auto=0x%02x pll=%d vco_ok=%d vco_act=%d vco=%d sub=%d\n",
+    sinfo(st, "MAX2165 stat=0x%02x auto=0x%02x pll=%d vco_ok=%d vco_act=%d vco=%d sub=%d\n",
           stat, autotune,
           (stat >> 4) & 1, (stat >> 6) & 1, (stat >> 5) & 1,
           autotune >> 6, (autotune >> 3) & 7);
@@ -2997,9 +3030,9 @@ static int __maybe_unused lme_post_c0_sequence(struct lme_state *st)
         gl5_write_win3(st, GL5_R_0C, 0x00);
         gl5_read_win(st, GL5_R_07, &v07);
         post_c0_read_4b(st, ++step, "write 07=0x1c (+09-0c=0)");
-        dinfo("post_c0: wrote 07=1c read=0x%02x\n", v07);
+        sinfo(st, "post_c0: wrote 07=1c read=0x%02x\n", v07);
     } else {
-        dinfo("post_c0: skip 07=1c/09-0c (already locked)\n");
+        sinfo(st, "post_c0: skip 07=1c/09-0c (already locked)\n");
     }
     msleep(10);
 
@@ -3015,10 +3048,10 @@ static int __maybe_unused lme_post_c0_sequence(struct lme_state *st)
         gl5_write_win3(st, GL5_R_0C, 0x00);
         gl5_read_win(st, GL5_R_07, &v07);
         post_c0_read_4b(st, ++step, "re-write 07=0x1c (+09-0c=0)");
-        dinfo("post_c0: after cmd09 re-07=1c read=0x%02x\n", v07);
+        sinfo(st, "post_c0: after cmd09 re-07=1c read=0x%02x\n", v07);
     } else if (gl5_hw_locked(st)) {
         gl5_read_win(st, GL5_R_STRENGTH, &v4b);
-        dinfo("post_c0: skip re-07=1c (locked 4b=0x%02x)\n", v4b);
+        sinfo(st, "post_c0: skip re-07=1c (locked 4b=0x%02x)\n", v4b);
     }
 
     gl5_write_alt_05(st, 0xC5, 0x00);
@@ -3030,7 +3063,7 @@ static int __maybe_unused lme_post_c0_sequence(struct lme_state *st)
     gl5_read_win(st, GL5_R_STRENGTH, &v4b);
     gl5_read_win(st, GL5_R_STATUS, &va4);
     gl5_read_win(st, GL5_R_7D, &v7d);
-    dinfo("post_c0 done: 4b=0x%02x a4=0x%02x 7d=0x%02x\n", v4b, va4, v7d);
+    sinfo(st, "post_c0 done: 4b=0x%02x a4=0x%02x 7d=0x%02x\n", v4b, va4, v7d);
     gl5_log_iface_regs(st, "post_c0 done (compare FTM)");
 
     gl5_gate_probe_and_select(st, "post-tune");
@@ -3060,16 +3093,16 @@ static int lme_c0_tune(struct lme_state *st, u32 freq_hz)
     }
 
     if (best_idx < 0) {
-        derr("C0查表失败 freq=%u\n", freq_hz);
+        serr(st, "C0查表失败 freq=%u\n", freq_hz);
         return -EINVAL;
     }
 
     memcpy(cmd, c0_table[best_idx].cmd, 17);
 
     if (best_diff == 0)
-        dinfo("C0调谐 %uHz: 精确命中表项\n", freq_hz);
+        sinfo(st, "C0调谐 %uHz: 精确命中表项\n", freq_hz);
     else
-        dinfo("C0调谐 %uHz: 最近表项 %uHz (偏差%ukHz)\n",
+        sinfo(st, "C0调谐 %uHz: 最近表项 %uHz (偏差%ukHz)\n",
               freq_hz, best_freq, best_diff / 1000);
 
     /* Save for gl5_ftm_post_c0 to build frequency-specific C0 command */
@@ -3112,10 +3145,10 @@ static int lme_c0_tune(struct lme_state *st, u32 freq_hz)
         int ret;
 
         ret = win3_read84(st, 0xc0, 0x04, 0x01, "c0.04 rd", &tf_rd);
-        dinfo("c0 TF pre-read raw=55 %02x ret=%d (c0_table=0x%02x)\n",
+        sinfo(st, "c0 TF pre-read raw=55 %02x ret=%d (c0_table=0x%02x)\n",
               tf_rd, ret, cmd[6]);
         win3_cmd(st, wc004, sizeof(wc004), 1, "c0.04=tf|40");
-        dinfo("c0 TF write=0x%02x (from c0_table[6]=0x%02x)\n",
+        sinfo(st, "c0 TF write=0x%02x (from c0_table[6]=0x%02x)\n",
               cmd[6] | 0x40, cmd[6]);
     }
 
@@ -3152,11 +3185,11 @@ static void lme_ts_urb_complete(struct urb *urb)
         if (!st->ts_first_in_logged) {
             st->ts_first_in_logged = true;
             if (st->ftm_c5_valid)
-                dinfo("TS first EP88 IN: %d bytes, +%lld us after C5\n",
+                sinfo(st, "TS first EP88 IN: %d bytes, +%lld us after C5\n",
                       urb->actual_length,
                       ktime_us_delta(ktime_get(), st->ftm_c5_done));
             else
-                dinfo("TS first EP88 IN: %d bytes\n", urb->actual_length);
+                sinfo(st, "TS first EP88 IN: %d bytes\n", urb->actual_length);
         }
         atomic_add(urb->actual_length, &st->ts_probe_rx);
         if (debug > 1) {
@@ -3165,7 +3198,7 @@ static void lme_ts_urb_complete(struct urb *urb)
             for (int j = 0; j < urb->actual_length; j++)
                 if (b[j] == 0x47) syncs++;
             u16 pid = (b[0] == 0x47) ? ((b[1] & 0x1F) << 8) | b[2] : 0xFFFF;
-            dinfo("TS: %dB first=0x%02x pid=0x%04x syncs=%d feeds=%d\n",
+            sinfo(st, "TS: %dB first=0x%02x pid=0x%04x syncs=%d feeds=%d\n",
                   urb->actual_length, b[0], pid, syncs,
                   list_empty(&st->demux.feed_list) ? 0 : 1);
 
@@ -3183,7 +3216,7 @@ static void lme_ts_urb_complete(struct urb *urb)
                     }
                     if ((urb->actual_length & 15) || urb->actual_length > 16)
                         pos += snprintf(hex + pos, sizeof(hex) - pos, "\n");
-                    dinfo("TS hexdump #%d (%dB):\n%s\n", n, urb->actual_length, hex);
+                    sinfo(st, "TS hexdump #%d (%dB):\n%s\n", n, urb->actual_length, hex);
                 }
             }
         }
@@ -3194,7 +3227,7 @@ static void lme_ts_urb_complete(struct urb *urb)
                 static atomic_t ts_aligned_log_cnt;
 
                 if (atomic_inc_return(&ts_aligned_log_cnt) <= 12) {
-                    dinfo("TS aligned: %dB (%d packets)\n",
+                    sinfo(st, "TS aligned: %dB (%d packets)\n",
                           aligned, aligned / TS_PACKET_SIZE);
                 }
             }
@@ -3202,18 +3235,18 @@ static void lme_ts_urb_complete(struct urb *urb)
     } else if (urb->status == 0 && urb->actual_length == 0) {
         static atomic_t ts_urb_zlen;
         if (atomic_inc_return(&ts_urb_zlen) <= 6)
-            dinfo("TS URB: 0-byte completion\n");
+            sinfo(st, "TS URB: 0-byte completion\n");
     } else if (urb->status != -ENOENT &&
                urb->status != -ECONNRESET &&
                urb->status != -ESHUTDOWN) {
-        dinfo("TS URB: status=%d len=%d\n", urb->status, urb->actual_length);
+        sinfo(st, "TS URB: status=%d len=%d\n", urb->status, urb->actual_length);
     }
 
     /* 重提交 */
     if (atomic_read(&st->ts_active)) {
         ret = usb_submit_urb(urb, GFP_ATOMIC);
         if (ret)
-            ddbg("TS URB 重提交失败: %d\n", ret);
+            sdbg(st, "TS URB 重提交失败: %d\n", ret);
     }
 }
 
@@ -3245,7 +3278,7 @@ static void lme_int_complete(struct urb *urb)
     }
     if (urb->status == 0 && urb->actual_length > 0 &&
         (int_log || atomic_inc_return(&int_log_cnt) <= 8))
-        dinfo("EP8A int: %d bytes %*ph\n", urb->actual_length,
+        sinfo(st, "EP8A int: %d bytes %*ph\n", urb->actual_length,
               min(urb->actual_length, 16), urb->transfer_buffer);
 
     if (urb->status == -ENOENT || urb->status == -ECONNRESET ||
@@ -3268,11 +3301,11 @@ static void lme_ep86_complete(struct urb *urb)
         int tot = atomic_add_return(urb->actual_length, &st->ep86_rx);
         int n = atomic_inc_return(&ep86_log);
         if (n <= 5 || (n % 200) == 0)
-            dinfo("EP86: %d bytes (total %d) %*ph\n", urb->actual_length, tot,
+            sinfo(st, "EP86: %d bytes (total %d) %*ph\n", urb->actual_length, tot,
                   min(urb->actual_length, 16), urb->transfer_buffer);
     } else if (urb->status && urb->status != -ENOENT &&
                urb->status != -ECONNRESET && urb->status != -ESHUTDOWN) {
-        dinfo("EP86: status %d\n", urb->status);
+        sinfo(st, "EP86: status %d\n", urb->status);
     }
     if (urb->status == -ENOENT || urb->status == -ECONNRESET ||
         urb->status == -ESHUTDOWN || urb->status == -ENODEV)
@@ -3298,7 +3331,7 @@ static void lme_ep86_start(struct lme_state *st)
         usb_fill_bulk_urb(st->ep86_urb[i], st->udev,
                           usb_rcvbulkpipe(st->udev, 0x86),
                           st->ep86_buf[i], 16384, lme_ep86_complete, st);
-        dinfo("EP86 URB[%d] submit ret=%d\n", i,
+        sinfo(st, "EP86 URB[%d] submit ret=%d\n", i,
               usb_submit_urb(st->ep86_urb[i], GFP_KERNEL));
     }
 }
@@ -3327,7 +3360,7 @@ static void lme_int_start(struct lme_state *st)
     int ret;
 
     if (!ep) {
-        dinfo("EP8A not present in current altsetting, skip int URB\n");
+        sinfo(st, "EP8A not present in current altsetting, skip int URB\n");
         return;
     }
     if (!st->int_urb) {
@@ -3345,7 +3378,7 @@ static void lme_int_start(struct lme_state *st)
                      LME_INT_BUF_SIZE, lme_int_complete, st,
                      ep->desc.bInterval);
     ret = usb_submit_urb(st->int_urb, GFP_KERNEL);
-    ddbg("EP8A int URB submitted (interval=%u) ret=%d\n",
+    sdbg(st, "EP8A int URB submitted (interval=%u) ret=%d\n",
          ep->desc.bInterval, ret);
 }
 
@@ -3397,7 +3430,7 @@ static int lme_ts_start(struct lme_state *st)
     for (i = 0; i < TS_URB_COUNT; i++) {
         ret = usb_submit_urb(st->ts_urbs[i].urb, GFP_KERNEL);
         if (ret) {
-            derr("TS URB[%d] 提交失败: %d\n", i, ret);
+            serr(st, "TS URB[%d] 提交失败: %d\n", i, ret);
             atomic_set(&st->ts_active, 0);
             goto err_submit;
         }
@@ -3409,7 +3442,7 @@ static int lme_ts_start(struct lme_state *st)
         lme_int_start(st);
     lme_ep86_start(st);
 
-    dinfo("TS URBs pending (EP=0x%02x, URB×%d)\n",
+    sinfo(st, "TS URBs pending (EP=0x%02x, URB×%d)\n",
           LME_EP_TS_IN, TS_URB_COUNT);
 
     mutex_unlock(&st->ts_mutex);
@@ -3457,11 +3490,11 @@ static __maybe_unused void lme_ts_resubmit_pending(struct lme_state *st)
             continue;
         ret = usb_submit_urb(st->ts_urbs[i].urb, GFP_KERNEL);
         if (ret)
-            dinfo("TS URB[%d] 重挂失败: %d\n", i, ret);
+            sinfo(st, "TS URB[%d] 重挂失败: %d\n", i, ret);
         else
             ok++;
     }
-    dinfo("TS URBs re-pending after set_interface (%d/%d)\n", ok, TS_URB_COUNT);
+    sinfo(st, "TS URBs re-pending after set_interface (%d/%d)\n", ok, TS_URB_COUNT);
 out:
     mutex_unlock(&st->ts_mutex);
 }
@@ -3493,7 +3526,7 @@ static void lme_ts_keepalive_fn(struct work_struct *work)
         lme_usb_talk(st, all, sizeof(all), rb, 1);
         lme_usb_talk(st, all, sizeof(all), rb, 1);
         lme_usb_talk(st, on, sizeof(on), rb, 1);
-        dinfo("TS one-shot re-arm sent (%d ms after start)\n", ts_keepalive_once_ms);
+        sinfo(st, "TS one-shot re-arm sent (%d ms after start)\n", ts_keepalive_once_ms);
         return;
     }
 
@@ -3523,7 +3556,7 @@ static void lme_ts_keepalive_start(struct lme_state *st)
 static void lme_ts_bridge_restart(struct lme_state *st)
 {
     if (st->feedcount <= 0 || !atomic_read(&st->ts_active)) {
-        dinfo("TS bridge_restart: skip (feed=%d URBs=%d)\n",
+        sinfo(st, "TS bridge_restart: skip (feed=%d URBs=%d)\n",
               st->feedcount, atomic_read(&st->ts_active));
         return;
     }
@@ -3546,7 +3579,7 @@ static __maybe_unused void lme_ts_stream_on(struct lme_state *st)
         msleep(LME_TS_KEEPALIVE_MS);
     }
     lme_ts_keepalive_start(st);
-    dinfo("TS stream ON (06 00 x%d + keepalive %dms)\n",
+    sinfo(st, "TS stream ON (06 00 x%d + keepalive %dms)\n",
           LME_TS_BRIDGE_ON_CNT, LME_TS_KEEPALIVE_MS);
 }
 
@@ -3565,6 +3598,16 @@ static void lme_ts_stop(struct lme_state *st)
         return;
     }
 
+    /*
+     * Stop the bridge output while the TS URBs are still pending.  Killing
+     * the URBs first leaves the bridge pushing TS into a full EP 0x88 FIFO;
+     * it then stops answering on EP 0x01, every later command times out and
+     * the stick ends up marked dead (seen with tvheadend mux scans, which
+     * close all feeds after each mux).
+     */
+    lme_usb_talk(st, clear, sizeof(clear), rb, 1);
+    msleep(20);
+
     atomic_set(&st->ts_active, 0);
 
     for (i = 0; i < TS_URB_COUNT; i++)
@@ -3573,7 +3616,7 @@ static void lme_ts_stop(struct lme_state *st)
         usb_kill_urb(st->int_urb);
     lme_ep86_kill(st, false);
     if (ts_ep86)
-        dinfo("EP86 total %d bytes this session\n", atomic_read(&st->ep86_rx));
+        sinfo(st, "EP86 total %d bytes this session\n", atomic_read(&st->ep86_rx));
 
     for (i = 0; i < TS_URB_COUNT; i++) {
         if (st->ts_urbs[i].buf)
@@ -3583,10 +3626,9 @@ static void lme_ts_stop(struct lme_state *st)
         st->ts_urbs[i].buf = NULL;
     }
 
-    lme_usb_talk(st, clear, sizeof(clear), rb, 1);
     st->ts_stream_started = false; /* next start_feed re-primes bridge */
     lme_ts_align_reset(st);
-    dinfo("TS stream stopped\n");
+    sinfo(st, "TS stream stopped\n");
 
     mutex_unlock(&st->ts_mutex);
 }
@@ -3606,7 +3648,7 @@ static int lme_start_feed(struct dvb_demux_feed *feed)
         wait_ms += 10;
     }
     if (wait_ms)
-        dinfo("demux start_feed: waited %d ms for tune\n", wait_ms);
+        sinfo(st, "demux start_feed: waited %d ms for tune\n", wait_ms);
 
     lme_hw_pid_add(st, feed->pid);
 
@@ -3619,11 +3661,18 @@ static int lme_start_feed(struct dvb_demux_feed *feed)
             msleep(5);
         }
         gl5_read_alt_05(st, 0xC2, &vc2);
-        dinfo("start_feed: GL5 C2=0x%02x (force=%d)\n", vc2, ts_c2_force);
+        sinfo(st, "start_feed: GL5 C2=0x%02x (force=%d)\n", vc2, ts_c2_force);
     }
 
     if (st->feedcount++ != 0) {
-        lme_hw_pid_program(st);
+        /*
+         * With the PID filter off the bridge already passes all PIDs (set
+         * once at stream start).  Don't send PID-table commands on every
+         * feed change: tvheadend opens/closes many feeds while streaming,
+         * and bridge commands during streaming upset the firmware.
+         */
+        if (pid_filter)
+            lme_hw_pid_program(st);
     } else {
         /* Windows 3.csv: set alt, bridge cmds with ACK, then submit TS IN URBs. */
         lme_ts_bridge_set_alt(st);
@@ -3631,7 +3680,7 @@ static int lme_start_feed(struct dvb_demux_feed *feed)
         if (!st->ts_stream_started) {
             lme_ts_bridge_stream_cmds(st, "start_feed");
         } else {
-            dinfo("demux start_feed: bridge already primed in win_start_demod\n");
+            sinfo(st, "demux start_feed: bridge already primed in win_start_demod\n");
             if (!atomic_read(&st->ts_active)) {
                 lme_ts_bridge_set_alt(st);
                 ret = lme_ts_start(st);
@@ -3641,7 +3690,7 @@ static int lme_start_feed(struct dvb_demux_feed *feed)
         }
 
         if (!atomic_read(&st->ts_active)) {
-            dinfo("demux start_feed: lme_ts_start (URBs after bridge cmds)\n");
+            sinfo(st, "demux start_feed: lme_ts_start (URBs after bridge cmds)\n");
             ret = lme_ts_start(st);
             if (ret) {
                 st->feedcount = 0;
@@ -3652,7 +3701,7 @@ static int lme_start_feed(struct dvb_demux_feed *feed)
 
         /* keepalive keeps firmware streaming; without it TS stops after ~16KB */
         lme_ts_keepalive_start(st);
-        dinfo("demux start_feed: URBs active, keepalive running\n");
+        sinfo(st, "demux start_feed: URBs active, keepalive running\n");
     }
     if (ret)
         lme_hw_pid_del(st, feed->pid);
@@ -3667,7 +3716,7 @@ static int lme_stop_feed(struct dvb_demux_feed *feed)
 
     if (st->feedcount > 0 && --st->feedcount == 0)
         lme_ts_stop(st);
-    else if (st->feedcount > 0)
+    else if (st->feedcount > 0 && pid_filter)
         lme_hw_pid_program(st);
     return 0;
 }
@@ -3697,11 +3746,11 @@ static int dtmb_set_frontend(struct dvb_frontend *fe)
 
     /* 防重入：避免dvbv5-zap多次调用打断lock流程 */
     if (atomic_cmpxchg(&st->demod_busy, 0, 1) != 0) {
-        dinfo("set_fe: 解调器忙，跳过 (freq=%u)\n", p->frequency);
+        sinfo(st, "set_fe: 解调器忙，跳过 (freq=%u)\n", p->frequency);
         return 0;
     }
 
-    dinfo("set_frontend: %u Hz\n", p->frequency);
+    sinfo(st, "set_frontend: %u Hz\n", p->frequency);
 
     st->ts_bridge_pending = false;
     st->ts_stream_started = false;
@@ -3718,7 +3767,7 @@ static int dtmb_set_frontend(struct dvb_frontend *fe)
 
     ret = lme_c0_tune(st, p->frequency);
     if (ret)
-        dinfo("C0/post_c0 序列失败: %d (继续尝试TS)\n", ret);
+        sinfo(st, "C0/post_c0 序列失败: %d (继续尝试TS)\n", ret);
 
     /* TS mode and TS enable are handled by start_feed → lme_ts_start.
      * FTM post-C0 + lock poll already done in lme_c0_tune → gl5_ftm_post_c0.
@@ -3745,7 +3794,7 @@ static int dtmb_read_status(struct dvb_frontend *fe, enum fe_status *s)
     if (atomic_read(&st->demod_busy) ||
         (no_i2c_streaming && atomic_read(&st->ts_active) && st->cached_fe_status)) {
         *s = st->cached_fe_status;
-        ddbg("read_status: busy/streaming → cached 0x%02x\n", *s);
+        sdbg(st, "read_status: busy/streaming → cached 0x%02x\n", *s);
         return 0;
     }
 
@@ -3767,7 +3816,7 @@ static int dtmb_read_status(struct dvb_frontend *fe, enum fe_status *s)
         *s |= FE_HAS_VITERBI | FE_HAS_SYNC | FE_HAS_LOCK;
 
     st->cached_fe_status = *s;
-    ddbg("read_status: 4b=0x%02x a4=0x%02x → 0x%02x\n",
+    sdbg(st, "read_status: 4b=0x%02x a4=0x%02x → 0x%02x\n",
          strength, status, *s);
     return 0;
 }
@@ -3818,7 +3867,7 @@ static int dtmb_read_ber(struct dvb_frontend *fe, u32 *v)
     for (i = 0; i < 4; i++) {
         t = 0; gl5_read_alt_05(st, 0xD4 + 3 - i, &t); err = (err << 8) | t;
     }
-    dinfo("GL5 pkt counter %dms: total=%u err=%u (%u pkt/s)\n",
+    sinfo(st, "GL5 pkt counter %dms: total=%u err=%u (%u pkt/s)\n",
           gl5_pkt_mon, total, err, gl5_pkt_mon ? total * 1000 / gl5_pkt_mon : 0);
     *v = err;
     return 0;
@@ -3856,7 +3905,7 @@ static int lme_i2c_write1(struct lme_state *st, u16 addr, u8 reg, u8 val)
     }
     ob[3] = reg;
     ob[4] = val;
-    ddbg2("i2c w %02x reg %02x = %02x\n", addr, reg, val);
+    sdbg2(st, "i2c w %02x reg %02x = %02x\n", addr, reg, val);
     return lme_usb_talk(st, ob, 5, rb, 4);
 }
 
@@ -3890,11 +3939,11 @@ static int lme_i2c_read1(struct lme_state *st, u16 addr, u8 reg, u8 *val)
     if (ret)
         return ret;
     if (rb[0] != 0x55 && rb[0] != 0x88) {
-        ddbg("i2c r %02x reg %02x: bad ack %02x %02x\n", addr, reg, rb[0], rb[1]);
+        sdbg(st, "i2c r %02x reg %02x: bad ack %02x %02x\n", addr, reg, rb[0], rb[1]);
         return -EIO;
     }
     *val = rb[1];
-    ddbg2("i2c r %02x reg %02x = %02x\n", addr, reg, *val);
+    sdbg2(st, "i2c r %02x reg %02x = %02x\n", addr, reg, *val);
     return 0;
 }
 
@@ -3914,7 +3963,7 @@ static int lme_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msg, int num)
             ret = lme_i2c_read1(st, m->addr, m->buf[0], &msg[i + 1].buf[0]);
             i++;
         } else {
-            derr("i2c: unsupported xfer addr=0x%02x flags=0x%x len=%u\n",
+            serr(st, "i2c: unsupported xfer addr=0x%02x flags=0x%x len=%u\n",
                  m->addr, m->flags, m->len);
             return -EOPNOTSUPP;
         }
@@ -3939,6 +3988,12 @@ static struct lme_state *ml_st(struct dvb_frontend *fe)
     return container_of(fe->dvb, struct lme_state, dvb_adap);
 }
 
+/* Stick wedged or unplugged: fail frontend calls at once so callers don't block */
+static bool ml_gone(struct lme_state *st)
+{
+    return st->dead || atomic_read(&st->disconnected);
+}
+
 static bool ml_streaming(struct lme_state *st)
 {
     return no_i2c_streaming && atomic_read(&st->ts_active);
@@ -3952,6 +4007,8 @@ static int ml_init(struct dvb_frontend *fe)
 {
     struct lme_state *st = ml_st(fe);
 
+    if (ml_gone(st))
+        return -ENODEV;
     if (atomic_read(&st->ts_active))
         return 0;
     return st->ml_ops.init ? st->ml_ops.init(fe) : 0;
@@ -3962,6 +4019,10 @@ static int ml_read_status(struct dvb_frontend *fe, enum fe_status *s)
     struct lme_state *st = ml_st(fe);
     int ret;
 
+    if (ml_gone(st)) {
+        *s = 0;
+        return -ENODEV;
+    }
     if (atomic_read(&st->demod_busy)) {
         *s = st->cached_fe_status;
         return 0;
@@ -4109,7 +4170,7 @@ static int ml_tuner_set_params(struct dvb_frontend *fe)
         st->max_shadow[i] = b[4 + i];
     max2165_write_reg(st, MAX_REG_BASEBAND_CTRL, 0x73);
     max2165_write_reg(st, MAX_REG_TRACK_FILTER, tf | 0x40);
-    dinfo("ml tuner %u kHz: NDIV=%u FRAC=0x%05x TF=0x%02x\n", f_khz, q, frac, tf);
+    sinfo(st, "ml tuner %u kHz: NDIV=%u FRAC=0x%05x TF=0x%02x\n", f_khz, q, frac, tf);
     msleep(20);
     return 0;
 }
@@ -4121,15 +4182,17 @@ static int ml_set_frontend(struct dvb_frontend *fe)
     enum fe_status s = 0;
     int ret, waited = 0;
 
+    if (ml_gone(st))
+        return -ENODEV;
     if (atomic_cmpxchg(&st->demod_busy, 0, 1) != 0)
         return 0;
 
     c->bandwidth_hz = 8000000;
-    dinfo("ml set_frontend: %u Hz\n", c->frequency);
+    sinfo(st, "ml set_frontend: %u Hz\n", c->frequency);
     st->cached_fe_status = 0;
     ret = st->ml_ops.set_frontend(fe);
 
-    while (waited < ml_lock_wait_ms) {
+    while (waited < ml_lock_wait_ms && !ml_gone(st)) {
         s = 0;
         st->ml_ops.read_status(fe, &s);
         if (s & FE_HAS_LOCK)
@@ -4139,7 +4202,7 @@ static int ml_set_frontend(struct dvb_frontend *fe)
     }
     st->cached_fe_status = s;
     ml_update_stats(fe, s, !atomic_read(&st->ts_active));
-    dinfo("ml set_frontend: %u Hz status=0x%02x after %d ms (ret=%d)\n",
+    sinfo(st, "ml set_frontend: %u Hz status=0x%02x after %d ms (ret=%d)\n",
           c->frequency, s, waited, ret);
 
     /* TS restarts only on a fresh 06 00 burst after the demod re-locks */
@@ -4176,7 +4239,7 @@ static struct dvb_frontend *lme_attach_mainline(struct lme_state *st)
     st->i2c_adap.dev.parent = &st->udev->dev;
     i2c_set_adapdata(&st->i2c_adap, st);
     if (i2c_add_adapter(&st->i2c_adap)) {
-        derr("i2c_add_adapter failed\n");
+        serr(st, "i2c_add_adapter failed\n");
         return NULL;
     }
     st->i2c_registered = true;
@@ -4198,7 +4261,7 @@ static struct dvb_frontend *lme_attach_mainline(struct lme_state *st)
 
     fe = dvb_attach(lgs8gxx_attach, &st->ml_demod_cfg, &st->i2c_adap);
     if (!fe) {
-        derr("lgs8gxx_attach failed\n");
+        serr(st, "lgs8gxx_attach failed\n");
         return NULL;
     }
     fe->dvb = &st->dvb_adap;
@@ -4229,7 +4292,7 @@ static struct dvb_frontend *lme_attach_mainline(struct lme_state *st)
         c->frequency = 586000000;
         c->bandwidth_hz = 8000000;
     }
-    dinfo("mainline frontend attached: lgs8gxx(LGS8GL5) + MAX2165 ref=%dkHz if=%dkHz\n",
+    sinfo(st, "mainline frontend attached: lgs8gxx(LGS8GL5) + MAX2165 ref=%dkHz if=%dkHz\n",
           ml_ref_khz, ml_if_khz);
     return fe;
 }
@@ -4273,22 +4336,25 @@ static u8 __maybe_unused lme_cksum(const u8 *d, int len)
     return s;
 }
 
+#define LME_FW_OUT_TIMEOUT_MAX 3
+
 static int lme_upload_fw_segment(struct lme_state *st, const u8 *data,
                                  u16 start, u16 end, u8 seg, bool pace_seg1)
 {
     u8 *buf;
     u8 rb[1];
-    int ret = 0, i;
+    int ret = 0, i, out_timeouts;
     bool soft_ok;
     const u8 PKT = 0x31;
 
-    dinfo("fw upload segment: %02x 31 offset=%u..%u (%u bytes)%s\n",
+    sinfo(st, "fw upload segment: %02x 31 offset=%u..%u (%u bytes)%s\n",
           seg, start, end ? (u16)(end - 1) : end, end - start,
           pace_seg1 ? " paced" : "");
 
     buf = kzalloc(128, GFP_KERNEL);
     if (!buf) return -ENOMEM;
 
+    out_timeouts = 0;
     for (i = start; i < end; ) {
         u8 dlen = ((end - i) > PKT) ? PKT : (u8)(end - i - 1);
         const u8 *src = data + i;
@@ -4301,6 +4367,27 @@ static int lme_upload_fw_segment(struct lme_state *st, const u8 *data,
 
         soft_ok = false;
         ret = lme_fw_usb_talk(st, buf, dlen + 4, rb, 1);
+        /*
+         * lme_fw_usb_talk() swallows IN timeouts, so -ETIMEDOUT here means
+         * the bridge never took the OUT packet.  A healthy ROM loader (or a
+         * live firmware) always drains EP 0x01; repeated OUT timeouts mean
+         * the bridge CPU is hung (typically left streaming by a previous
+         * session: TS keeps flowing by DMA but no command is ever read).
+         * Only a power cycle clears that, and a VM/host reboot does not cut
+         * USB power.  Give up at once instead of grinding through ~170
+         * packets x 500 ms in the hub worker.
+         */
+        if (ret == -ETIMEDOUT) {
+            if (++out_timeouts >= LME_FW_OUT_TIMEOUT_MAX) {
+                serr(st, "bridge does not accept firmware packets (EP 0x01 stalled @%d): "
+                     "its CPU is hung. Unplug and replug the stick (a reboot "
+                     "does not power-cycle USB)\n", i);
+                kfree(buf);
+                return -ENODEV;
+            }
+        } else {
+            out_timeouts = 0;
+        }
         /* ROM bootloader may not ACK every packet; timeout is OK if OUT succeeded.
          * Only fail on hard USB errors (not timeout -110 or bad ack from bridge). */
         if (ret == -110 || ret == -ETIMEDOUT || ret == -EOVERFLOW) {
@@ -4309,7 +4396,7 @@ static int lme_upload_fw_segment(struct lme_state *st, const u8 *data,
             soft_ok = true;
         } else if (ret || (!soft_ok && rb[0] != 0x88 && rb[0] != 0x77 &&
                            rb[0] != 0x44 && rb[0] != 0x00)) {
-            derr("固件上传失败 seg=%u @%d ret=%d ack=0x%02x\n",
+            serr(st, "固件上传失败 seg=%u @%d ret=%d ack=0x%02x\n",
                  seg, i, ret, rb[0]);
             kfree(buf);
             return -EIO;
@@ -4335,7 +4422,7 @@ static int lme_upload_fw_data_legacy(struct lme_state *st, const u8 *data, u16 s
         return ret;
 
     /* Legacy mac/Linux route: segment1 first, then BRIDGE_81, then segment2. */
-    dinfo("fw upload control: 81 0b before 02 31 main code stream\n");
+    sinfo(st, "fw upload control: 81 0b before 02 31 main code stream\n");
     lme_usb_talk(st, cmd81, sizeof(cmd81), rb, 1);
     return lme_upload_fw_segment(st, data, 500, size, 0x02, false);
 }
@@ -4344,7 +4431,7 @@ static int lme_upload_fw_data_annotated_602_md(struct lme_state *st,
                                                const u8 *data, u16 size)
 {
     if (size <= 500) {
-        derr("固件大小异常 %u，无法走 annotated 602.md 上传\n", size);
+        serr(st, "固件大小异常 %u，无法走 annotated 602.md 上传\n", size);
         return -EINVAL;
     }
 
@@ -4370,12 +4457,12 @@ static int lme_upload_fw_data_strict_win_csv(struct lme_state *st,
                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
     if (size <= 500) {
-        derr("固件大小异常 %u，无法走 strict win csv 上传\n", size);
+        serr(st, "固件大小异常 %u，无法走 strict win csv 上传\n", size);
         return -EINVAL;
     }
 
     /* Windows 602 capture starts with BRIDGE_81, then immediately 02 31 from fw offset 500. */
-    dinfo("fw upload control: 81 0b before strict 02 31 offset 500..\n");
+    sinfo(st, "fw upload control: 81 0b before strict 02 31 offset 500..\n");
     lme_usb_talk(st, cmd81, sizeof(cmd81), rb, 1);
     return lme_upload_fw_segment(st, data, 500, size, 0x02, false);
 }
@@ -4401,14 +4488,14 @@ static int lme_upload_fw_data(struct lme_state *st, const u8 *data, u16 size)
 {
     switch (lme_pick_fw_upload_mode()) {
     case 1:
-        dinfo("firmware upload path: strict Windows CSV (81 -> 02 31 offset 500..)\n");
+        sinfo(st, "firmware upload path: strict Windows CSV (81 -> 02 31 offset 500..)\n");
         return lme_upload_fw_data_strict_win_csv(st, data, size);
     case 2:
-        dinfo("firmware upload path: annotated 602.md full path (01 31 -> 81 -> 02 31)\n");
+        sinfo(st, "firmware upload path: annotated 602.md full path (01 31 -> 81 -> 02 31)\n");
         return lme_upload_fw_data_annotated_602_md(st, data, size);
     case 0:
     default:
-        dinfo("firmware upload path: legacy mac/linux segmented upload\n");
+        sinfo(st, "firmware upload path: legacy mac/linux segmented upload\n");
         return lme_upload_fw_data_legacy(st, data, size);
     }
 
@@ -4447,13 +4534,35 @@ static int lme_download_fw(struct lme_state *st)
     u8 rb[5];
     int ret;
 
-    const char *fw_name = (fw_file && *fw_file) ? fw_file : LME_FW_NAME;
+    const char *fw_name;
     bool legacy_tail;
 
-    ret = request_firmware(&fw, fw_name, &st->udev->dev);
-    if (ret) { derr("找不到固件 %s\n", fw_name); return ret; }
+    if (fw_file && *fw_file) {
+        fw_name = fw_file;
+        ret = request_firmware(&fw, fw_name, &st->udev->dev);
+    } else {
+        /*
+         * Prefer the image from the Windows driver: it keeps serving EP 0x01
+         * commands while TS is streaming.  The 5300-byte image stops reading
+         * commands within ~0.5 s of "06 00" and never recovers (not even
+         * after the stream is stopped), so the first retune hangs the stick
+         * until it is power-cycled -- e.g. every tvheadend mux scan.
+         */
+        fw_name = LME_FW_WIN_NAME;
+        ret = firmware_request_nowarn(&fw, fw_name, &st->udev->dev);
+        if (ret) {
+            fw_name = LME_FW_NAME;
+            ret = request_firmware(&fw, fw_name, &st->udev->dev);
+        }
+    }
+    if (ret) { serr(st, "找不到固件 %s\n", fw_name); return ret; }
+    if (fw->size == 5300)
+        serr(st, "%s is the 5300-byte image: it stops answering commands once "
+             "streaming starts, so retuning (tvheadend scans, channel changes) "
+             "hangs the stick until replugged. Install %s (tools/extract-firmware.py)\n",
+             fw_name, LME_FW_WIN_NAME);
 
-    dinfo("上传固件 %s (%zu bytes)\n", fw_name, fw->size);
+    sinfo(st, "上传固件 %s (%zu bytes)\n", fw_name, fw->size);
     /* the 5300-byte image needs the captured 82 23 tail; others carry their own */
     legacy_tail = (fw->size == 5300);
     fw_data = kmemdup(fw->data, fw->size, GFP_KERNEL);
@@ -4465,7 +4574,7 @@ static int lme_download_fw(struct lme_state *st)
     ret = lme_upload_fw_data(st, fw_data, (u16)fw->size);
     kfree(fw_data);
     release_firmware(fw);
-    if (ret) { derr("固件上传失败\n"); return ret; }
+    if (ret) { serr(st, "固件上传失败\n"); return ret; }
 
     /* Windows 3.csv: BRIDGE_82 right before 0x8A */
     if (legacy_tail) {
@@ -4481,7 +4590,7 @@ static int lme_download_fw(struct lme_state *st)
     buf[1] = 0x00;
     lme_usb_talk(st, buf, 2, rb, 5);
     msleep(300);  /* Windows: ~257ms before first I2C */
-    dinfo("固件上传完成 (0x8A 00)\n");
+    sinfo(st, "固件上传完成 (0x8A 00)\n");
 
     return 0;
 }
@@ -4542,26 +4651,44 @@ static bool lme_wait_bridge_ready(struct lme_state *st, int ms_total)
     int waited = 0, ret = -ETIMEDOUT, tries;
     u8 id = 0, reset = 0;
 
-    msleep(500);
-    waited += 500;
-    tries = ms_total > waited ? (ms_total - waited) / 100 : 0;
+    /*
+     * Real wall-clock budget.  Probe runs in the USB hub worker, so every
+     * second spent here also blocks enumeration of every other USB device
+     * (including this stick's own warm re-enumeration).  A bridge that hands
+     * over in place answers on the first poll (~500 ms); one that has
+     * re-enumerated only produces timeouts, so stop after a few of those.
+     */
+    unsigned long deadline = jiffies + msecs_to_jiffies(ms_total);
+    unsigned long t0 = jiffies;
+    int timeouts = 0;
 
-    for (int i = 0; i < tries; i++, waited += 100) {
+    msleep(500);
+    for (tries = 0; time_before(jiffies, deadline); tries++) {
         ret = gl5_demod_read(st, 0x00, &id);
+        waited = jiffies_to_msecs(jiffies - t0);
         if (ret == 0 && gl5_chip_id_valid(id)) {
             gl5_demod_read(st, GL5_R_RESET, &reset);
-            dinfo("post-8A bridge ready @%dms chip_id=0x%02x reset=0x%02x\n",
+            sinfo(st, "post-8A bridge ready @%dms chip_id=0x%02x reset=0x%02x\n",
                   waited, id, reset);
             return true;
         }
-        if ((i % 5) == 0)
-            dinfo("post-8A gl5[%d]: ret=%d chip_id=0x%02x\n",
-                  i, ret, id);
+        if (ret == -ENODEV || ret == -ESHUTDOWN || ret == -EPROTO)
+            break;
+        if (ret == -ETIMEDOUT && ++timeouts >= same_probe_max_timeouts) {
+            sinfo(st, "post-8A: %d consecutive timeouts @%dms, bridge has re-enumerated\n",
+                  timeouts, waited);
+            break;
+        }
+        if (ret != -ETIMEDOUT)
+            timeouts = 0;
+        if ((tries % 5) == 0)
+            sinfo(st, "post-8A gl5[%d]: ret=%d chip_id=0x%02x @%dms\n",
+                  tries, ret, id, waited);
         msleep(100);
     }
 
-    derr("post-8A bridge not ready after %dms (last ret=%d chip_id=0x%02x)\n",
-         ms_total, ret, id);
+    serr(st, "post-8A bridge not ready after %ums (last ret=%d chip_id=0x%02x)\n",
+         jiffies_to_msecs(jiffies - t0), ret, id);
     return false;
 }
 
@@ -4574,7 +4701,7 @@ static bool lme_warm_string2_prime(struct lme_state *st)
     for (i = 0; i < 2; i++) {
         memset(raw, 0, sizeof(raw));
         lme_get_string2_state(st, raw, &n, &ret);
-        dinfo("warm string2[%d]: ret=%d raw=%*phN\n", i, ret, n, raw);
+        sinfo(st, "warm string2[%d]: ret=%d raw=%*phN\n", i, ret, n, raw);
         if (n >= 6 &&
             raw[0] == 0x06 && raw[1] == 0x03 &&
             raw[2] == 0x47 && raw[3] == 0x47 &&
@@ -4588,11 +4715,11 @@ static bool lme_warm_string2_prime(struct lme_state *st)
 static bool lme_try_same_probe_handover(struct lme_state *st)
 {
     if (same_probe_wait_ms <= 0) {
-        derr("same-probe disabled by same_probe_wait_ms=%d\n", same_probe_wait_ms);
+        serr(st, "same-probe disabled by same_probe_wait_ms=%d\n", same_probe_wait_ms);
         return false;
     }
 
-    dinfo("post-8A same-probe wait start budget=%dms\n", same_probe_wait_ms);
+    sinfo(st, "post-8A same-probe wait start budget=%dms\n", same_probe_wait_ms);
     return lme_wait_bridge_ready(st, same_probe_wait_ms);
 }
 
@@ -4604,11 +4731,11 @@ static int lme_probe(struct usb_interface *intf,
                      const struct usb_device_id *id)
 {
     struct usb_device *udev = interface_to_usbdev(intf);
-    struct lme_state  *st;
+    struct lme_state  *st = NULL;
     int  i, ret;
     bool warm;
 
-    dinfo("probe: %04x:%04x\n",
+    sinfo(st, "probe: %04x:%04x\n",
           le16_to_cpu(udev->descriptor.idVendor),
           le16_to_cpu(udev->descriptor.idProduct));
 
@@ -4649,7 +4776,7 @@ static int lme_probe(struct usb_interface *intf,
     warm = (le16_to_cpu(udev->descriptor.bcdDevice) == 0x0010);
 
     if (warm && force_cold && !fw_uploaded) {
-        dinfo("warm attach (bcd=0x%04x): force cold reset + firmware upload\n",
+        sinfo(st, "warm attach (bcd=0x%04x): force cold reset + firmware upload\n",
               le16_to_cpu(udev->descriptor.bcdDevice));
         lme_coldreset(st);
         msleep(800);
@@ -4658,7 +4785,7 @@ static int lme_probe(struct usb_interface *intf,
         ret = lme_download_fw(st);
         if (ret)
             goto err_urb;
-        dinfo("固件上传完成，等待 warm 重枚举\n");
+        sinfo(st, "固件上传完成，等待 warm 重枚举\n");
         st->warm_attach = true;
         st->fw_done_in_probe = true;
         fw_uploaded = true;
@@ -4673,13 +4800,13 @@ static int lme_probe(struct usb_interface *intf,
          * Keep force_cold=0 semantics: no firmware re-upload on warm.
          */
         if (lme_warm_string2_prime(st)) {
-            dinfo("bridge alive (GGGG)，跳过固件上传\n");
+            sinfo(st, "bridge alive (GGGG)，跳过固件上传\n");
             st->warm_attach = true;
             atomic_set(&bridge_log_count, 0);
             goto warm_init;
         }
 
-        derr("warm attach: string2 not ready, force_cold=0 so skip firmware reupload\n");
+        serr(st, "warm attach: string2 not ready, force_cold=0 so skip firmware reupload\n");
         ret = -EAGAIN;
         goto err_urb;
     }
@@ -4687,11 +4814,11 @@ static int lme_probe(struct usb_interface *intf,
     /* Cold ROM: alt 1 required for bulk firmware path. */
     if (!warm) {
         ret = usb_set_interface(udev, 0, 1);
-        dinfo("cold/upload alt1 select ret=%d\n", ret);
+        sinfo(st, "cold/upload alt1 select ret=%d\n", ret);
         msleep(50);
     }
 
-    dinfo("bridge 无 GGGG，上传固件\n");
+    sinfo(st, "bridge 无 GGGG，上传固件\n");
     ret = lme_download_fw(st);
     if (ret)
         goto err_urb;
@@ -4701,36 +4828,36 @@ static int lme_probe(struct usb_interface *intf,
     st->warm_attach = true;
     atomic_set(&bridge_log_count, 0);
     if (post_8a_delay_ms > 0) {
-        dinfo("post-8A extra delay %dms before wait_warm_reenum\n",
+        sinfo(st, "post-8A extra delay %dms before wait_warm_reenum\n",
               post_8a_delay_ms);
         msleep(post_8a_delay_ms);
     }
     if (post_8a_usb_reset) {
         int reset_ret;
 
-        dinfo("post-8A usb_reset_device experiment start\n");
+        sinfo(st, "post-8A usb_reset_device experiment start\n");
         reset_ret = usb_reset_device(st->udev);
-        dinfo("post-8A usb_reset_device experiment ret=%d\n", reset_ret);
+        sinfo(st, "post-8A usb_reset_device experiment ret=%d\n", reset_ret);
     }
 
 post_fw_handover:
     switch (post_fw_handover_mode) {
     case 1:
-        dinfo("post-fw handover mode=1 (same-probe only)\n");
+        sinfo(st, "post-fw handover mode=1 (same-probe only)\n");
         if (lme_try_same_probe_handover(st))
             goto warm_init;
-        derr("same-probe handover failed; mode=1 so abort current probe\n");
+        serr(st, "same-probe handover failed; mode=1 so abort current probe\n");
         ret = -EIO;
         goto err_urb;
     case 2:
-        dinfo("post-fw handover mode=2 (hybrid same-probe -> re-enum)\n");
+        sinfo(st, "post-fw handover mode=2 (hybrid same-probe -> re-enum)\n");
         if (lme_try_same_probe_handover(st))
             goto warm_init;
-        dinfo("same-probe handover failed; falling back to warm re-enumeration\n");
+        sinfo(st, "same-probe handover failed; falling back to warm re-enumeration\n");
         goto wait_warm_reenum;
     case 0:
     default:
-        dinfo("固件上传完成，退出当前probe并等待warm重枚举\n");
+        sinfo(st, "固件上传完成，退出当前probe并等待warm重枚举\n");
         goto wait_warm_reenum;
     }
 
@@ -4740,15 +4867,15 @@ wait_warm_reenum:
 
 warm_init:
     if (!st->fw_done_in_probe && !lme_warm_string2_prime(st)) {
-        derr("warm init: bridge 无 GGGG 且本 probe 未上传固件\n");
+        serr(st, "warm init: bridge 无 GGGG 且本 probe 未上传固件\n");
         ret = -EIO;
         goto err_urb;
     }
     ret = usb_set_interface(udev, 0, 1);
     if (st->fw_done_in_probe)
-        dinfo("warm bulk alt1 reselect ret=%d (current-probe firmware upload path)\n", ret);
+        sinfo(st, "warm bulk alt1 reselect ret=%d (current-probe firmware upload path)\n", ret);
     else
-        dinfo("warm bulk alt1 select ret=%d\n", ret);
+        sinfo(st, "warm bulk alt1 select ret=%d\n", ret);
     msleep(500);  /* post-firmware boot settle */
     msleep(200);  /* 等USB稳定，避免MAX2165 I2C风暴 */
 
@@ -4758,7 +4885,7 @@ warm_init:
                                 THIS_MODULE,
                                 &udev->dev,
                                 adapter_nr);
-    if (ret < 0) { derr("dvb_register_adapter失败\n"); goto err_urb; }
+    if (ret < 0) { serr(st, "dvb_register_adapter失败\n"); goto err_urb; }
 
     /* 初始化frontend（内嵌在state里，不单独malloc）*/
     memcpy(&st->fe.ops, &dtmb_fe_ops, sizeof(dtmb_fe_ops));
@@ -4788,12 +4915,12 @@ warm_init:
     st->demux.stop_feed  = lme_stop_feed;
 
     ret = dvb_dmx_init(&st->demux);
-    if (ret) { derr("dvb_dmx_init失败: %d\n", ret); goto err_adap; }
+    if (ret) { serr(st, "dvb_dmx_init失败: %d\n", ret); goto err_adap; }
 
     st->dmxdev.demux = &st->demux.dmx;
     st->dmxdev.filternum = st->demux.filternum;
     ret = dvb_dmxdev_init(&st->dmxdev, &st->dvb_adap);
-    if (ret) { derr("dvb_dmxdev_init失败: %d\n", ret); goto err_dmx; }
+    if (ret) { serr(st, "dvb_dmxdev_init失败: %d\n", ret); goto err_dmx; }
 
     /* 注册frontend */
     st->fep = &st->fe;
@@ -4803,33 +4930,33 @@ warm_init:
         /* stock bring-up first: firmware-side GL5/MAX2165 init + probe blob */
         ret = gl5_init(st);
         if (ret)
-            derr("GL5 init失败（非致命）: %d\n", ret);
+            serr(st, "GL5 init失败（非致命）: %d\n", ret);
         mfe = lme_attach_mainline(st);
         if (mfe)
             st->fep = mfe;
         else
-            derr("mainline frontend unavailable, using stock C0 path\n");
+            serr(st, "mainline frontend unavailable, using stock C0 path\n");
     }
     ret = dvb_register_frontend(&st->dvb_adap, st->fep);
-    if (ret) { derr("dvb_register_frontend失败: %d\n", ret); goto err_dmxdev; }
+    if (ret) { serr(st, "dvb_register_frontend失败: %d\n", ret); goto err_dmxdev; }
 
     st->fe_hw.source = DMX_FRONTEND_0;
     ret = st->demux.dmx.add_frontend(&st->demux.dmx, &st->fe_hw);
-    if (ret) { derr("add_frontend失败: %d\n", ret); goto err_fe; }
+    if (ret) { serr(st, "add_frontend失败: %d\n", ret); goto err_fe; }
     ret = st->demux.dmx.connect_frontend(&st->demux.dmx, &st->fe_hw);
-    if (ret) { derr("connect_frontend失败: %d\n", ret); goto err_fe_conn; }
+    if (ret) { serr(st, "connect_frontend失败: %d\n", ret); goto err_fe_conn; }
 
     /* GL5上电初始化 */
     if (st->fep == &st->fe) {
         ret = gl5_init(st);
         if (ret)
-            derr("GL5 init失败（非致命）: %d\n", ret);
+            serr(st, "GL5 init失败（非致命）: %d\n", ret);
     }
 
     /* probe完成，之后disconnect才做完整清理 */
     atomic_set(&st->probe_ok, 1);
 
-    dinfo("初始化完成 → /dev/dvb/adapter%d\n", st->dvb_adap.num);
+    sinfo(st, "初始化完成 → /dev/dvb/adapter%d\n", st->dvb_adap.num);
     return 0;
 
 err_fe_conn:
@@ -4855,19 +4982,21 @@ err_urb:
 static void lme_disconnect(struct usb_interface *intf)
 {
     struct lme_state *st = usb_get_intfdata(intf);
+    char name[32];
     int i;
 
     if (!st) return;
+    strscpy(name, LME_DEVNAME(st), sizeof(name));
 
     /* 防double-disconnect */
     if (atomic_xchg(&st->disconnected, 1) != 0) {
-        dinfo("disconnect: 已处理，跳过\n");
+        sinfo(st, "disconnect: 已处理，跳过\n");
         return;
     }
 
     if (atomic_read(&st->probe_ok) == 0) {
         /* probe未完成（固件上传阶段的正常重枚举）*/
-        dinfo("disconnect: probe未完成，仅释放URB\n");
+        sinfo(st, "disconnect: probe未完成，仅释放URB\n");
         for (i = 0; i < TS_URB_COUNT; i++)
             if (st->ts_urbs[i].urb)
                 usb_free_urb(st->ts_urbs[i].urb);
@@ -4876,7 +5005,7 @@ static void lme_disconnect(struct usb_interface *intf)
         return;
     }
 
-    dinfo("disconnect: 开始清理\n");
+    sinfo(st, "disconnect: 开始清理\n");
 
     lme_ts_stop(st);
     lme_int_free(st);
@@ -4896,7 +5025,7 @@ static void lme_disconnect(struct usb_interface *intf)
 
     kfree(st);
     usb_set_intfdata(intf, NULL);
-    dinfo("disconnect: 完成\n");
+    pr_info("lme_dtmb %s: disconnect: 完成\n", name);
 }
 
 /* ================================================================== */
@@ -4934,41 +5063,41 @@ static int lme_ftm602_report2_handshake(struct lme_state *st, const char *ctx)
     ret = lme_usb_talk_fast_exact(st, all_pids, sizeof(all_pids), rb, 1);
     if (ret && !first_ret)
         first_ret = ret;
-    dinfo("TS %s: report2 #27/#28 all_pids -> %02x ret=%d\n",
+    sinfo(st, "TS %s: report2 #27/#28 all_pids -> %02x ret=%d\n",
           ctx, rb[0], ret);
 
     memset(rb, 0, sizeof(rb));
     ret = lme_usb_talk_fast_exact(st, ack77, sizeof(ack77), rb, sizeof(all_pids));
     if (ret && !first_ret)
         first_ret = ret;
-    dinfo("TS %s: report2 #29/#30 77 -> %*phN ret=%d\n",
+    sinfo(st, "TS %s: report2 #29/#30 77 -> %*phN ret=%d\n",
           ctx, (int)sizeof(all_pids), rb, ret);
 
     memset(rb, 0, sizeof(rb));
     ret = lme_usb_talk_fast_exact(st, all_pids, sizeof(all_pids), rb, 1);
     if (ret && !first_ret)
         first_ret = ret;
-    dinfo("TS %s: report2 #31/#32 all_pids -> %02x ret=%d\n",
+    sinfo(st, "TS %s: report2 #31/#32 all_pids -> %02x ret=%d\n",
           ctx, rb[0], ret);
 
     memset(rb, 0, sizeof(rb));
     ret = lme_usb_talk_fast_exact(st, ack88, sizeof(ack88), rb, sizeof(stream_on));
     if (ret && !first_ret)
         first_ret = ret;
-    dinfo("TS %s: report2 #33/#34 88 -> %*phN ret=%d\n",
+    sinfo(st, "TS %s: report2 #33/#34 88 -> %*phN ret=%d\n",
           ctx, (int)sizeof(stream_on), rb, ret);
 
     memset(rb, 0, sizeof(rb));
     ret = lme_usb_talk_fast_exact(st, stream_on, sizeof(stream_on), rb, 1);
     if (ret && !first_ret)
         first_ret = ret;
-    dinfo("TS %s: report2 #35/#36 06 00 -> %02x ret=%d\n",
+    sinfo(st, "TS %s: report2 #35/#36 06 00 -> %02x ret=%d\n",
           ctx, rb[0], ret);
 
     ret = lme_usb_talk_fast_exact(st, ack88, sizeof(ack88), NULL, 0);
     if (ret && !first_ret)
         first_ret = ret;
-    dinfo("TS %s: report2 #37 final 88 ret=%d\n", ctx, ret);
+    sinfo(st, "TS %s: report2 #37 final 88 ret=%d\n", ctx, ret);
 
     return first_ret;
 }
@@ -4991,5 +5120,6 @@ MODULE_DESCRIPTION("LME2510C+LGS8GL5+MAX2165 DTMB USB Driver");
 MODULE_AUTHOR("逆向工程整理");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(LME_DTMB_VERSION);
+MODULE_FIRMWARE(LME_FW_WIN_NAME);
 MODULE_FIRMWARE(LME_FW_NAME);
 MODULE_FIRMWARE(LME_ROM_NAME);
