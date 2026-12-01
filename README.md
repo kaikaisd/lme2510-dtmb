@@ -172,6 +172,12 @@ immediately, so tvheadend can move on to another tuner. Replug the stick to
 recover. tvheadend may miss an adapter that disappears and comes back within a
 few seconds at start-up; restart tvheadend once all sticks have settled.
 
+A stick whose bridge CPU has hung keeps that state across a host or VM reboot,
+because USB power is not cut. The driver then logs `bridge does not accept
+firmware packets ... its CPU is hung` at probe and gives up within a couple of
+seconds. A USB reset, port power toggle or controller rebind from inside a VM
+does not help; unplug the stick (or power-cycle its port on the hypervisor).
+
 ### Power
 
 These sticks draw a lot of current while tuning and streaming. Several sticks

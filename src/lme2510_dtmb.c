@@ -831,7 +831,7 @@ static int lme_cmd09(struct lme_state *st)
 
     for (i = 0; i < 6; i++) {
         ret = lme_usb_talk(st, w, 2, r, sizeof(r));
-        if (ret == 0)
+        if (ret == 0 || ret == -ENODEV)
             break;
         msleep(80);
     }
@@ -3596,6 +3596,16 @@ static void lme_ts_stop(struct lme_state *st)
         return;
     }
 
+    /*
+     * Stop the bridge output while the TS URBs are still pending.  Killing
+     * the URBs first leaves the bridge pushing TS into a full EP 0x88 FIFO;
+     * it then stops answering on EP 0x01, every later command times out and
+     * the stick ends up marked dead (seen with tvheadend mux scans, which
+     * close all feeds after each mux).
+     */
+    lme_usb_talk(st, clear, sizeof(clear), rb, 1);
+    msleep(20);
+
     atomic_set(&st->ts_active, 0);
 
     for (i = 0; i < TS_URB_COUNT; i++)
@@ -3614,7 +3624,6 @@ static void lme_ts_stop(struct lme_state *st)
         st->ts_urbs[i].buf = NULL;
     }
 
-    lme_usb_talk(st, clear, sizeof(clear), rb, 1);
     st->ts_stream_started = false; /* next start_feed re-primes bridge */
     lme_ts_align_reset(st);
     sinfo(st, "TS stream stopped\n");
@@ -3654,7 +3663,14 @@ static int lme_start_feed(struct dvb_demux_feed *feed)
     }
 
     if (st->feedcount++ != 0) {
-        lme_hw_pid_program(st);
+        /*
+         * With the PID filter off the bridge already passes all PIDs (set
+         * once at stream start).  Don't send PID-table commands on every
+         * feed change: tvheadend opens/closes many feeds while streaming,
+         * and bridge commands during streaming upset the firmware.
+         */
+        if (pid_filter)
+            lme_hw_pid_program(st);
     } else {
         /* Windows 3.csv: set alt, bridge cmds with ACK, then submit TS IN URBs. */
         lme_ts_bridge_set_alt(st);
@@ -3698,7 +3714,7 @@ static int lme_stop_feed(struct dvb_demux_feed *feed)
 
     if (st->feedcount > 0 && --st->feedcount == 0)
         lme_ts_stop(st);
-    else if (st->feedcount > 0)
+    else if (st->feedcount > 0 && pid_filter)
         lme_hw_pid_program(st);
     return 0;
 }
@@ -3970,6 +3986,12 @@ static struct lme_state *ml_st(struct dvb_frontend *fe)
     return container_of(fe->dvb, struct lme_state, dvb_adap);
 }
 
+/* Stick wedged or unplugged: fail frontend calls at once so callers don't block */
+static bool ml_gone(struct lme_state *st)
+{
+    return st->dead || atomic_read(&st->disconnected);
+}
+
 static bool ml_streaming(struct lme_state *st)
 {
     return no_i2c_streaming && atomic_read(&st->ts_active);
@@ -3983,6 +4005,8 @@ static int ml_init(struct dvb_frontend *fe)
 {
     struct lme_state *st = ml_st(fe);
 
+    if (ml_gone(st))
+        return -ENODEV;
     if (atomic_read(&st->ts_active))
         return 0;
     return st->ml_ops.init ? st->ml_ops.init(fe) : 0;
@@ -3993,6 +4017,10 @@ static int ml_read_status(struct dvb_frontend *fe, enum fe_status *s)
     struct lme_state *st = ml_st(fe);
     int ret;
 
+    if (ml_gone(st)) {
+        *s = 0;
+        return -ENODEV;
+    }
     if (atomic_read(&st->demod_busy)) {
         *s = st->cached_fe_status;
         return 0;
@@ -4152,6 +4180,8 @@ static int ml_set_frontend(struct dvb_frontend *fe)
     enum fe_status s = 0;
     int ret, waited = 0;
 
+    if (ml_gone(st))
+        return -ENODEV;
     if (atomic_cmpxchg(&st->demod_busy, 0, 1) != 0)
         return 0;
 
@@ -4160,7 +4190,7 @@ static int ml_set_frontend(struct dvb_frontend *fe)
     st->cached_fe_status = 0;
     ret = st->ml_ops.set_frontend(fe);
 
-    while (waited < ml_lock_wait_ms) {
+    while (waited < ml_lock_wait_ms && !ml_gone(st)) {
         s = 0;
         st->ml_ops.read_status(fe, &s);
         if (s & FE_HAS_LOCK)
@@ -4304,12 +4334,14 @@ static u8 __maybe_unused lme_cksum(const u8 *d, int len)
     return s;
 }
 
+#define LME_FW_OUT_TIMEOUT_MAX 3
+
 static int lme_upload_fw_segment(struct lme_state *st, const u8 *data,
                                  u16 start, u16 end, u8 seg, bool pace_seg1)
 {
     u8 *buf;
     u8 rb[1];
-    int ret = 0, i;
+    int ret = 0, i, out_timeouts;
     bool soft_ok;
     const u8 PKT = 0x31;
 
@@ -4320,6 +4352,7 @@ static int lme_upload_fw_segment(struct lme_state *st, const u8 *data,
     buf = kzalloc(128, GFP_KERNEL);
     if (!buf) return -ENOMEM;
 
+    out_timeouts = 0;
     for (i = start; i < end; ) {
         u8 dlen = ((end - i) > PKT) ? PKT : (u8)(end - i - 1);
         const u8 *src = data + i;
@@ -4332,6 +4365,27 @@ static int lme_upload_fw_segment(struct lme_state *st, const u8 *data,
 
         soft_ok = false;
         ret = lme_fw_usb_talk(st, buf, dlen + 4, rb, 1);
+        /*
+         * lme_fw_usb_talk() swallows IN timeouts, so -ETIMEDOUT here means
+         * the bridge never took the OUT packet.  A healthy ROM loader (or a
+         * live firmware) always drains EP 0x01; repeated OUT timeouts mean
+         * the bridge CPU is hung (typically left streaming by a previous
+         * session: TS keeps flowing by DMA but no command is ever read).
+         * Only a power cycle clears that, and a VM/host reboot does not cut
+         * USB power.  Give up at once instead of grinding through ~170
+         * packets x 500 ms in the hub worker.
+         */
+        if (ret == -ETIMEDOUT) {
+            if (++out_timeouts >= LME_FW_OUT_TIMEOUT_MAX) {
+                serr(st, "bridge does not accept firmware packets (EP 0x01 stalled @%d): "
+                     "its CPU is hung. Unplug and replug the stick (a reboot "
+                     "does not power-cycle USB)\n", i);
+                kfree(buf);
+                return -ENODEV;
+            }
+        } else {
+            out_timeouts = 0;
+        }
         /* ROM bootloader may not ACK every packet; timeout is OK if OUT succeeded.
          * Only fail on hard USB errors (not timeout -110 or bad ack from bridge). */
         if (ret == -110 || ret == -ETIMEDOUT || ret == -EOVERFLOW) {
