@@ -55,6 +55,8 @@
 #define LME_VID           0x3344
 #define LME_PID           0x1120
 #define LME_FW_NAME       "dvb-usb-lme2510c-dtmb.fw"
+/* extracted from the Windows LME_DTV.sys (tools/extract-firmware.py); preferred */
+#define LME_FW_WIN_NAME   "dvb-usb-lme2510c-mvb3885.fw"
 #define LME_ROM_NAME      "dvb-usb-lme2510c-dtmb-rom.fw"
 
 #define LME_EP_CMD_OUT    0x01   /* Bulk OUT: 控制/I2C命令 */
@@ -145,7 +147,7 @@ MODULE_PARM_DESC(ts_c2_val, "GL5 reg C2 TS interface byte (0x28=parallel default
 
 static char *fw_file;
 module_param(fw_file, charp, 0444);
-MODULE_PARM_DESC(fw_file, "Override bridge firmware file in /lib/firmware (e.g. dvb-usb-lme2510c-mvb3885.fw)");
+MODULE_PARM_DESC(fw_file, "Override bridge firmware file in /lib/firmware (default: " LME_FW_WIN_NAME ", else " LME_FW_NAME ")");
 
 static int fe_mainline = 1;
 module_param(fe_mainline, int, 0444);
@@ -4532,11 +4534,33 @@ static int lme_download_fw(struct lme_state *st)
     u8 rb[5];
     int ret;
 
-    const char *fw_name = (fw_file && *fw_file) ? fw_file : LME_FW_NAME;
+    const char *fw_name;
     bool legacy_tail;
 
-    ret = request_firmware(&fw, fw_name, &st->udev->dev);
+    if (fw_file && *fw_file) {
+        fw_name = fw_file;
+        ret = request_firmware(&fw, fw_name, &st->udev->dev);
+    } else {
+        /*
+         * Prefer the image from the Windows driver: it keeps serving EP 0x01
+         * commands while TS is streaming.  The 5300-byte image stops reading
+         * commands within ~0.5 s of "06 00" and never recovers (not even
+         * after the stream is stopped), so the first retune hangs the stick
+         * until it is power-cycled -- e.g. every tvheadend mux scan.
+         */
+        fw_name = LME_FW_WIN_NAME;
+        ret = firmware_request_nowarn(&fw, fw_name, &st->udev->dev);
+        if (ret) {
+            fw_name = LME_FW_NAME;
+            ret = request_firmware(&fw, fw_name, &st->udev->dev);
+        }
+    }
     if (ret) { serr(st, "找不到固件 %s\n", fw_name); return ret; }
+    if (fw->size == 5300)
+        serr(st, "%s is the 5300-byte image: it stops answering commands once "
+             "streaming starts, so retuning (tvheadend scans, channel changes) "
+             "hangs the stick until replugged. Install %s (tools/extract-firmware.py)\n",
+             fw_name, LME_FW_WIN_NAME);
 
     sinfo(st, "上传固件 %s (%zu bytes)\n", fw_name, fw->size);
     /* the 5300-byte image needs the captured 82 23 tail; others carry their own */
@@ -5096,5 +5120,6 @@ MODULE_DESCRIPTION("LME2510C+LGS8GL5+MAX2165 DTMB USB Driver");
 MODULE_AUTHOR("逆向工程整理");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(LME_DTMB_VERSION);
+MODULE_FIRMWARE(LME_FW_WIN_NAME);
 MODULE_FIRMWARE(LME_FW_NAME);
 MODULE_FIRMWARE(LME_ROM_NAME);

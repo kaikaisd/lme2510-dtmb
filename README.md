@@ -39,22 +39,26 @@ This driver started from the reverse-engineered kernel driver in
 ### 1. Firmware (required)
 
 The LME2510C firmware is loaded into the bridge's RAM at every plug-in. It is
-proprietary and **not included** in this repository. Put one of these at
-`/lib/firmware/dvb-usb-lme2510c-dtmb.fw`:
+proprietary and **not included** in this repository. The driver looks for these
+files in `/lib/firmware`, in this order:
 
-- **Recommended (tested with every result above):** the 5300-byte image
-  shipped by [xuyizai/dtmb-linux](https://gitee.com/xuyizai/dtmb-linux) as
-  `userspace/firmware/dvb-usb-lme2510c-dtmb-5300.fw`.
-- **Alternative:** extract it from the Windows driver `MVB3885_driver_v10beta`
-  (`LME_DTV.sys`):
+1. **`dvb-usb-lme2510c-mvb3885.fw` (recommended).** Extract it from the Windows
+   driver `MVB3885_driver_v10beta` (`LME_DTV.sys`):
 
-  ```bash
-  python3 tools/extract-firmware.py /path/to/LME_DTV.sys dvb-usb-lme2510c-mvb3885.fw
-  sudo cp dvb-usb-lme2510c-mvb3885.fw /lib/firmware/
-  ```
+   ```bash
+   python3 tools/extract-firmware.py /path/to/LME_DTV.sys dvb-usb-lme2510c-mvb3885.fw
+   sudo cp dvb-usb-lme2510c-mvb3885.fw /lib/firmware/
+   ```
 
-  Then load the module with `fw_file=dvb-usb-lme2510c-mvb3885.fw`. This image
-  loads and streams, but the 5300-byte one has had far more testing.
+2. **`dvb-usb-lme2510c-dtmb.fw`:** the 5300-byte image shipped by
+   [xuyizai/dtmb-linux](https://gitee.com/xuyizai/dtmb-linux) as
+   `userspace/firmware/dvb-usb-lme2510c-dtmb-5300.fw`. **It can only stream one
+   mux.** Its bridge CPU stops answering commands within half a second of the
+   stream starting and never recovers, so the first retune (every tvheadend
+   mux scan, every channel change to another mux) hangs the stick until it is
+   unplugged. The driver logs a warning when it falls back to this image.
+
+`fw_file=<name>` forces a specific file.
 
 ### 2. Driver package (deb / rpm)
 
